@@ -1,0 +1,186 @@
+"""
+tinyserve: a small vLLM-style inference engine in one file.
+
+This is a simpler implementation of Paged KV Cache with prefix caching, 
+continuous batching with chunked prefill, FlashAttention (or a pure torch reference), 
+CUDA graphs for decoding and an OpenAI-compatible HTTP Server
+
+Current support for Llama class models like Llama3, Qwen2/3 and Qwen3MoE
+"""
+import argparse
+import asyncio
+import atexit
+import copy
+import datetime
+import faulthandler
+import glob
+import json
+import os
+import queue
+import re
+import signal
+import socket
+import threading
+import time
+import uuid
+from collections import OrderedDict, deque
+from dataclasses import dataclass
+import traceback
+import warnings
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+import torch.nn.functional as F
+import torch.nn as nn
+
+from huggingface_hub import snapshot_download
+from safetensors import safe_open
+from transformers import AutoConfig
+from transformers import AutoTokenizer, GenerationConfig
+
+from fastapi import Request as HTTPRequest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse, StreamingResponse
+
+try:
+    from flash_attn import flash_attn_varlen_func
+    FLASH_ATTN_AVAILABLE = True
+except:
+    FLASH_ATTN_AVAILABLE = False
+
+@dataclass
+class Config:
+
+    model: str
+    dtype: torch.dtype = torch.bfloat16 # bfloat16 inference by default
+    max_model_len: str = 4096 # max prompt + output we accept
+    attention_backend: str = "triton" # triton (ours, tinykernels.py) | flash_attn | torch (reference)
+    use_triton_kernels: bool = True # fused RMSNorm, RoPE, SiLU, MoE (False: the plain torch ops)
+    block_size: int = 0 # 0 is autoselect for backend
+    max_num_seqs: int = 128 # max requests we can have in a batch
+    max_num_batched_tokens: int = 2048 # token budget per step
+    gpu_memory_utilization: float = 0.85 # total gpu memory allocated
+    enable_prefix_caching: bool = True # reuse common prefixes
+    use_cuda_graphs: bool = True # capture cuda graphs for decode only
+    seed: int = 0 # determinism
+
+    tensor_parallel_size: int = 1 # split dense layers like Megatron
+    expert_parallel: bool = False # MoE under tp > 1: whole experts per GPU instead of slicing every expert
+    p2p_all_reduce: bool = True # tp > 1: our all-reduce over NVLink/P2P (tinycomm.py) instead of NCCL
+
+    def __post_init__(self):
+        # if flash_attn not available dont use
+        if self.attention_backend == "flash_attn" and not FLASH_ATTN_AVAILABLE:
+            warnings.warn("flash attention not available, default to torch")
+            self.attention_backend = "torch"
+
+        if (self.attention_backend == "triton" or self.use_triton_kernels) and not TRITON_KERNELS_AVAILABLE:
+            warnings.warn("triton kernels not available, falling back to flash_attn (or torch) and torch ops")
+            if self.attention_backend == "triton":
+                self.attention_backend = "flash_attn" if FLASH_ATTN_AVAILABLE else "torch"
+            self.use_triton_kernels = False
+
+        # the P2P all-reduce is one of the Triton kernels: --no-triton-kernels means NCCL
+        if not self.use_triton_kernels:
+            self.p2p_all_reduce = False
+
+        # set page size as small as possible based on backend
+        if self.block_size == 0:
+            self.block_size = 256 if self.attention_backend == "flash_attn" else 16
+
+        # our manually looped torch implementation cant be cuda graphed
+        if self.attention_backend == "torch":
+            self.use_cuda_graphs = False  # its Python loop can't be captured
+
+        assert self.tensor_parallel_size <= torch.cuda.device_count(), \
+            f"--tensor-parallel-size {self.tensor_parallel_size} but only {torch.cuda.device_count()} GPUs visible"
+
+
+@dataclass
+class SamplingParams:
+    temperature: float = 1.0 # 0 means greedy decode
+    top_p: float = 1.0
+    top_k: int = -1          # -1 means off
+    max_tokens: int = 64     # max tokens to gen
+    ignore_eos: bool = False # normally we stop gen on eos token
+
+
+class Request:
+
+    def __init__(self, 
+                 request_id: str, 
+                 prompt_ids: list[int], 
+                 params: SamplingParams):
+
+        self.request_id = request_id
+        self.prompt_len = len(prompt_ids)
+
+        # prompt + generated so far
+        self.token_ids = list(prompt_ids) 
+        self.params = params
+
+        # how many of those tokens already have K/V written
+        self.num_computed_tokens = 0
+
+        # async scheduling. We will run the scheduler for step n+1 while the GPU
+        # is running step n. This means the new token from step n hasnt arrived yet
+        # so we keep a placeholder. the pending_row tells us which row in that
+        # steps sampled tokens it is in
+        self.pending = 0
+        self.pending_row = -1
+
+        # this requests page table (what blocks contain the KV cache
+        # for this specific request?)
+        self.block_ids: list[int] = []
+
+
+        # One has per full block, for prefix reuse
+        self.block_hashes: list[int] = [] 
+        self.num_cached_tokens = 0 # prefix-cache hits at admission
+        self.logprobs: list[torch.Tensor] = []
+        self.finished = False
+        self.finish_reason: str | None = None
+
+        # some metadata about the request if it was preempted or chunk prefilled
+        self.was_preempted = False
+        self.was_chunked_prefill = False
+
+    @property
+    def num_tokens(self):
+        return len(self.token_ids)
+
+    @property
+    def output_ids(self):
+        # everything after the prompt is what was generated
+        return self.token_ids[self.prompt_len:]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('command',choices=['serve','generate','kv-demo','attn-demo','bench'])
+    ap.add_argument("--model", default="Qwen/Qwen3-4B")
+    ap.add_argument("--port",type=int,default=8000)
+    ap.add_argument("--prompt", default="The capital of France is")
+    ap.add_argument("--max-tokens",type=int,default=64)
+    ap.add_argument("--temperature",type=float,default=0.0)
+    ap.add_argument("--attention-backend",default="flash-attn",choices=['flash_attn','torch'])
+    ap.add_argument("--max-model-len",type=int,default=8192)
+    ap.add_argument("--max-num-seqs",type=int,default=128)
+    ap.add_argument("--max-num-batched_tokens",type=int,default=2048)
+    ap.add_argument("-gpu-memory-utilization",type=float,default=0.85)
+    ap.add_argument("--no-cuda-graphs",action='store true')
+    ap.add_argument("--no-prefix-caching",action='store true')
+    ap.add_argument("--bench-num-prompts",type=int,default=100)
+    ap.add_argument("--bench-bins",default="1,64,512,2048",help="prompt length bin edges in tokens, prompts are split equally across bins")
+    ap.add_argument("--bench-max-tokens",type=int,default=512)
+    ap.add_argument("--bench-hf-batch-size",type=int,default=16)
+    ap.add_argument("--ignore-eos",action="store true",help="bench every request")
+    ap.add_argument("--bench-prefix-tokens",type=int,default=1024,help="bench length of the system prompt")
+    ap.add_argument("--bench-raw",action="store true",help="bench use the raw instruction")
+    ap.add_argument("--seed",type=int,default=0)
+    a = ap.parse_args()
+
+if __name__ == '__main__':
+    main()
