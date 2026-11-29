@@ -55,7 +55,7 @@ class Config:
 
     model: str
     dtype: torch.dtype = torch.bfloat16 # bfloat16 inference by default
-    max_model_len: str = 4096 # max prompt + output we accept
+    max_model_len: int = 4096 # max prompt + output we accept
     attention_backend: str = "triton" # triton (ours, tinykernels.py) | flash_attn | torch (reference)
     use_triton_kernels: bool = True # fused RMSNorm, RoPE, SiLU, MoE (False: the plain torch ops)
     block_size: int = 0 # 0 is autoselect for backend
@@ -153,8 +153,35 @@ class Request:
 
     @property
     def output_ids(self):
-        # everything after the prompt is what was generated
         return self.token_ids[self.prompt_len:]
+
+class KVcacheManager:
+
+    def __init__(self,num_blocks,block_size,enable_caching):
+        self.block_size = block_size
+        self.enable_caching = enable_caching
+        self.ref_cnt = [0]*block_size
+        self.block_hash: list[int|None] = [None]*block_size
+        self.free: OrderedDict[int,None] = OrderedDict((i,None) for i in range(1,num_blocks))
+        self.hash_to_block: dict[int,int] = {}
+
+    @property
+    def num_free(self):
+        return len(self.free)
+
+    def _update_hashes(self,req):
+        bs = self.block_size
+        while len(req.block_hashes) < req.num_tokens//bs:
+            i = len(req.block_hashes)
+            parent = req.block_hashes[-1] if req.block_hashes else None
+            req.block_hashes.append(
+                hash(
+                    (parent,tuple(req.token_ids[i*bs: (i+1)*bs]))
+                )
+            )
+
+
+
 
 
 def main():
