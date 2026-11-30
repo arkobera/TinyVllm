@@ -180,8 +180,21 @@ class KVcacheManager:
                 )
             )
 
+    def find_cached_prefix(self,req):
+        if not self.enable_caching:
+            return []
+        self._update_hashes(req)
+        max_blocks = (req.num_tokens-1)//self.block_size
+        hits = []
+        for h in req.block_hashes[:max_blocks]:
+            b = self.hash_to_block.get(h)
+            if b is None:
+                break
+            hits.append(b)
+        return hits
 
-
+    def allocate(self, req, num_new_tokens, cached):
+        
 
 
 def main():
