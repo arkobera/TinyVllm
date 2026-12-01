@@ -194,6 +194,50 @@ class KVcacheManager:
         return hits
 
     def allocate(self, req, num_new_tokens, cached):
+
+        total = (
+            req.num_computed_tokens
+            + len(cached)*self.block_size
+            + num_new_tokens
+        )
+
+        toal_needed_blocks = -(-total//self.block_size)
+        need = toal_needed_blocks - len(req.block_ids) - len(cached)
+        reclaim = sum(
+            1 for b in cached if self.ref_cnt[b] == 0
+        )
+        if need + reclaim > self.free:
+            return False
+
+        for b in cached:
+            if self.ref_cnt[b] == 0:
+                del self.free[b]
+            self.ref_cnt[b] += 1
+            req.block_ids.append(b)
+
+        for x in range(max(need,0)):
+            b, _ = self.free.popitem(last=False)
+            if self.block_hash[b] is None:
+                self.hash_to_block.pop(self.block_hash[b],None) #type: ignore
+                self.block_hash[b] = None
+            self.ref_cnt[b] = 1
+            req.block_ids.append(b)
+
+        self._register_full_blocks(req, total) # type: ignore
+        return True
+
+
+    def _register_full_blocks(self,req,num_tokens):
+        if not self.enable_caching:
+            return
+        self._update_hashes(req)
+
+        for i in range(num_tokens//self.block_size):
+            b,h = req.block_ids[i], req.block_hashes[i]
+            if self.block_hash[b] is None:
+                self.block_hash[b] = h
+                self.hash_to_block.setdefault(h,b)
+
         
 
 
