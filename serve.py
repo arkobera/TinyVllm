@@ -217,7 +217,7 @@ class KVcacheManager:
 
         for x in range(max(need,0)):
             b, _ = self.free.popitem(last=False)
-            if self.block_hash[b] is None:
+            if self.block_hash[b] is not None:
                 self.hash_to_block.pop(self.block_hash[b],None) #type: ignore
                 self.block_hash[b] = None
             self.ref_cnt[b] = 1
@@ -238,8 +238,50 @@ class KVcacheManager:
                 self.block_hash[b] = h
                 self.hash_to_block.setdefault(h,b)
 
+    def free_request(self, req):
+        for b in reversed(req.block_ids):
+            self.ref_cnt[b] -= 1
+            if self.ref_cnt[b] == 0:
+                self.free[b] = None
+        req.block_ids = []
         
+@dataclass
+class ScheduledRequest:
+    req: Request
+    num_computed: int
+    num_new: int
 
+    @property
+    def completes_prompt(self):
+        """
+        Returns True if this request reqches the end or last chunk of prefil 
+        else false
+        """
+        return self.num_computed + self.num_new >= self.req.num_tokens
+
+
+class Scheduler:
+
+    def __init__(self, cfg, kv):
+        self.cfg = cfg
+        self.kv = kv
+        self.waiting = deque()
+        self.running = []
+
+    def add(self, req):
+        self.waiting.append(req)
+
+    def has_work(self):
+        return bool(self.waiting or self.running)
+
+    def schedule(self):
+        budget = self.cfg.max_num_batched_tokens
+        plan = {}
+        preempted = False
+        i = 0
+        while i < len(self.running) and budget>0:
+            req = self.running[i]
+            n = min(req.num_tokens-req.num_computed_tokens, budget)
 
 def main():
     ap = argparse.ArgumentParser()
