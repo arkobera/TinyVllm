@@ -276,13 +276,51 @@ class Scheduler:
 
     def schedule(self):
         budget = self.cfg.max_num_batched_tokens
-        plan = {}
+        plan = {} # mapping from req_id to number of tokens computed
         preempted = False
         i = 0
         while i < len(self.running) and budget>0:
             req = self.running[i]
             n = min(req.num_tokens-req.num_computed_tokens, budget)
-
+            while not self.kv.allocate(req,n):
+                victim = self.running.pop()
+                self.kv.free_request(victim)
+                victim.num_computed_tokens = 0 #If get lucky then reclaim cached tokens
+                self.waiting.append(victim)
+                budget += plan.pop(victim.request_id,0)
+                preempted = True
+                if victim is req:
+                    break
+            if req not in self.running:
+                break
+            plan[req.request_id] = n
+            budget -= n
+            i += 1
+            
+        while (not preempted and self.waiting and budget > 0 and len(self.running) < self.cfg.max_num_seqs):
+            req = self.waiting[0]
+            cached = self.kv.find_cached_prefix(req)
+            n = min(req.num_tokens-len(cached)*self.cfg.block_size,budget)
+            if not self.kv.allocate(req,n,cached):
+                break
+            self.waiting.popleft()
+            req.num_computed_tokens = len(cached)*self.cfg.block_size
+            req.num_cached_tokens = max(req.num_computed_tokens,req.num_cached_tokens)
+            self.running.append(req)
+            plan[req.request_id] = n
+            budget -= n
+        
+        batch = []
+        for req in self.running:
+            if req.request_id in plan:
+                batch.append(
+                    ScheduledRequest(
+                        req,req.num_computed_tokens, plan[req.request_id]
+                    )
+                )
+                req.num_computed_tokens += plan[req.request_id]
+        return batch
+    
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('command',choices=['serve','generate','kv-demo','attn-demo','bench'])
