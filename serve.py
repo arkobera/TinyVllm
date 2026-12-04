@@ -320,6 +320,76 @@ class Scheduler:
                 )
                 req.num_computed_tokens += plan[req.request_id]
         return batch
+
+    def finish(self, req: Request, reson: str):
+        req.finished, req.finish_reason = True, reason #type: ignore
+        if req in self.running:
+            self.running.remove(req)
+        elif req in self.waiting:
+            self.waiting.remove(req)
+        self.kv.free_request(req)
+
+
+@dataclass
+class AttnMetadata:
+    slot_mapping: torch.Tensor
+    query_start_loc: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    block_table: torch.Tensor
+    num_seqs: int
+    max_query_len: int
+    max_seq_lens: int
+    query_start_loc_cpu: list[int]
+    seq_lens_loc_cpu: list[int]
+
+
+def torch_ref_attention(
+        q,        # Tokens * Num Head * Head Dimension
+        k_cache,  # [n_pages * batch_size * num of attention heads * Head Dimension]
+        v_cache,  
+        meta,     #  query_start_loc, query_end_loc
+        scale     # 1/sqrt(D)
+):
+    out = torch.empty_like(q)
+    # H = num query heads
+    # Hkv = kv heads
+    # bs = batch size
+    H, Hkv, bs = q.shape[1], k_cache.shape[2], k_cache[1]
+    # qsl[:], qsl[i+1]: query slice
+    # seq_lens[i] = full context length
+    qsl, seq_lens = meta.query_start_loc_cpu, meta.seq_lens_loc_cpu
+
+    for i in range(meta.num_seq):
+        s, e, kv_len = qsl[i], qsl[i+1], seq_lens[i]
+        q_len = e-s
+        blocks = meta.block_table[i,:-(-kv_len//bs)].long()
+        k = k_cache[blocks].flatten(0,1)[:kv_len]
+        v = v_cache[blocks].flatten(0,1)[:kv_len]
+
+        k = k.transpose(0,1).repeat_interleave(H//Hkv,0)
+        v = v.transpose(0,1).repeat_interleave(H//Hkv,0)
+
+        q_pos = torch.arange(kv_len-q_len,kv_len,device=q.device)
+        mask = torch.arange(kv_len, device=q.device)[None,:] <= q_pos[:,None]
+
+        o = F.scaled_dot_product_attention(
+            q[s:e].transpose(0,1),k,v,attn_mask=mask,scale=scale
+        )
+        out[s:e] = o.transpose(0,1)
+    return out
+
+
+def flash_attention(q,k_cache, v_cache, meta, scale):
+    return flash_attn_varlen_func(
+        q,k_cache,v_cache,
+        cu_seglens_q = meta.query_start_loc, cu_seqlens_k=meta.cu_seglens_k,
+        softmax_scale=scale,causal=True, block_table=meta.block_table
+    )
+
+
+ATTENTION_BACKENDS = {"flash_attn": flash_attention, "torch": torch_ref_attention}
+ATTN_META: AttnMetadata | None = None
+ATTN_FN = flash_attention
     
 def main():
     ap = argparse.ArgumentParser()
