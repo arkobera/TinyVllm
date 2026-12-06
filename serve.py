@@ -386,10 +386,350 @@ def flash_attention(q,k_cache, v_cache, meta, scale):
         softmax_scale=scale,causal=True, block_table=meta.block_table
     )
 
+def kv_cache_demo():
+    B = 4
+    mgr = KVcacheManager(num_blocks=8, block_size=B, enable_caching=True)
+
+    def cached_pages():
+        return [b for b, h in enumerate(mgr.block_hash) if h is not None]
+
+    def dump(label, *reqs):
+        print(f"\n=== {label} ===")
+        print(f"  free (LRU front): {list(mgr.free)}")
+        print(f"  ref_cnt:          {mgr.ref_cnt}")
+        print(f"  hashed pages:     {cached_pages()}")
+        for r in reqs:
+            print(f"  {r.request_id}: {r.num_tokens} tok, computed={r.num_computed_tokens}, "
+                  f"pages={r.block_ids}, hashes={len(r.block_hashes)}")
+
+    dump("fresh (page 0 reserved)")
+
+    # 1. chunked prefill
+    a = Request("A", [10, 11, 12, 13, 14, 15], SamplingParams(max_tokens=4))
+    print("\nA: 6-token prompt, budget 4. admit -> lookup once.")
+    print("  hits", mgr.find_cached_prefix(a), mgr.allocate(a, 4))
+    a.num_computed_tokens = 4
+    dump("A chunk 1, page 1 full, hashed", a)
+
+    print("\nA still live: rest of prompt. no lookup.")
+    print("  allocate +2", mgr.allocate(a, 2))
+    a.num_computed_tokens = 6
+    dump("A prompt done, page 2 half full, not hashed", a)
+
+    # 2. decode
+    print("\nA decodes two tokens into the slots in page 2.")
+    for t in (16, 17):
+        a.token_ids.append(t)
+        mgr.allocate(a, 1)
+        a.num_computed_tokens += 1
+    dump("A = 8 tokens, page 2 now hashed", a)
+
+    # 3. B shares first block only
+    b = Request("B", [10, 11, 12, 13, 77, 88], SamplingParams(max_tokens=4))
+    hits = mgr.find_cached_prefix(b)
+    print("\nB admit: same first 4 tokens.")
+    print("  hits", hits, mgr.allocate(b, 2, cached=hits))
+    b.num_computed_tokens = len(hits) * B + 2
+    dump("B attached page 1, new page for 77,88", a, b)
+    print(f"  page {hits[0]} ref_cnt={mgr.ref_cnt[hits[0]]} (A and B)")
+
+    # 4. why max_blocks uses num_tokens-1
+    c = Request("C", a.token_ids[:8], SamplingParams(max_tokens=4))
+    print("\nC admit: exactly A's 8 tokens (2 full hashed blocks).")
+    print("  hits", mgr.find_cached_prefix(c), ", one block, not two.")
+    print("  (num_tokens-1)//B leaves one token to run; cache has K/V, not logits.")
+
+    # 5. free A
+    print("\nA finishes. tail page freed first.")
+    mgr.free_request(a)
+    dump("A gone, page 2 free but still hashed; page 1 held by B", b)
+
+    # 6. eviction
+    d = Request("D", list(range(200, 220)), SamplingParams(max_tokens=4))
+    h2 = a.block_hashes[1]
+    print("\nD needs 5 pages; free =", list(mgr.free))
+    print("  A's 2nd block lives on page", mgr.hash_to_block.get(h2), "(front of free)")
+    print("  allocate D +20", mgr.allocate(d, 20))
+    d.num_computed_tokens = 20
+    dump("D took every free page", b, d)
+    print("  A's 2nd block now at", mgr.hash_to_block.get(h2), "(evicted with page 2)")
+    print("  page 1 lives: B still holds it.")
+
+    # 7. OOM on pages
+    e = Request("E", [1, 2, 3, 4], SamplingParams(max_tokens=4))
+    print("\nE: no free pages.")
+    print("  allocate E +4", mgr.allocate(e, 4), ", no mutation")
+
+def attention_demo():
+
+    torch.manual_seed(0)
+
+    dev, dt = "cuda", torch.bfloat16
+    H, Hkv, D = 8, 2, 64 # 8 query heads sharing 2 KV heads (GQA)
+    PAGE = 256 # upstream flash-attn: pages of 256 tokens
+    scale = D ** -0.5
+
+    # what each request contributes to this step
+    spec = [("A  decode", 1, 600), ("B  fresh prompt", 5, 0), ("C  prefill chunk", 4, 300)]
+
+    # set up metadata
+    seq_lens = [q + c for _, q, c in spec]
+    n_pages = [-(-s // PAGE) for s in seq_lens]
+    num_blocks = 1 + sum(n_pages)         # page 0 is the null page, never used
+
+    # randomly scatter the pages and build the block table
+    perm = (torch.randperm(num_blocks - 1) + 1).tolist()
+    kv = torch.zeros(2, num_blocks, PAGE, Hkv, D, device=dev, dtype=dt)
+    k_cache, v_cache = kv[0], kv[1]
+
+    block_table = torch.zeros(len(spec), max(n_pages), dtype=torch.int32)
+    q_rows, k_new, v_new, slots, taken = [], [], [], [], 0
+    for i, ((_, q_len, ctx), np_) in enumerate(zip(spec, n_pages)):
+
+        # grab the pages for this specific page
+        pages = perm[taken:taken + np_]
+
+        # iterate number of pages used up
+        taken += np_
+
+        # assign the block table (padded to max blocks)
+        block_table[i, :np_] = torch.tensor(pages, dtype=torch.int32)
+        slot = lambda t: pages[t // PAGE] * PAGE + t % PAGE
+
+        # Context tokens are already in the cache from earlier steps.
+        # lets just fill it with random stuff as an example
+        for t in range(ctx):
+            k_cache.view(-1, Hkv, D)[slot(t)] = torch.randn(Hkv, D, device=dev, dtype=dt)
+            v_cache.view(-1, Hkv, D)[slot(t)] = torch.randn(Hkv, D, device=dev, dtype=dt)
+
+        # This step's tokens: the model would write these, then attend.
+        q_rows.append(torch.randn(q_len, H, D, device=dev, dtype=dt))
+        k_new.append(torch.randn(q_len, Hkv, D, device=dev, dtype=dt))
+        v_new.append(torch.randn(q_len, Hkv, D, device=dev, dtype=dt))
+        slots += [slot(t) for t in range(ctx, ctx + q_len)]
+
+    # queries concatenated to [T, H, D]
+    q = torch.cat(q_rows)
+
+    # store our slot mapping (which global index does each token go to)
+    slot_mapping = torch.tensor(slots, device=dev)
+
+    # build the query starts ([0 1 6 10])
+    qsl = [0]
+    for _, q_len, _ in spec:
+        qsl.append(qsl[-1] + q_len)
+
+    # build our kv lens [0, 601, 606, 910]
+    cu_k = [0]
+    for s_ in seq_lens:
+        cu_k.append(cu_k[-1] + s_)
+    
+    meta = AttnMetadata(
+        slot_mapping=slot_mapping,
+        query_start_loc=torch.tensor(qsl, dtype=torch.int32, device=dev),
+        cu_seqlens_k=torch.tensor(cu_k, dtype=torch.int32, device=dev),
+        block_table=block_table.to(dev),
+        num_seqs=len(spec), max_query_len=max(q for _, q, _ in spec),
+        max_seq_len=max(seq_lens), query_start_loc_cpu=qsl, seq_lens_cpu=seq_lens)
+
+    print("One step, three requests, one flat batch of", q.shape[0], "tokens\n")
+    print(f"  {'request':18} {'q_len':>6} {'ctx':>5} {'seq_len':>8}  pages (scattered)")
+    for i, (label, q_len, ctx) in enumerate(spec):
+        pages = block_table[i, :n_pages[i]].tolist()
+        print(f"  {label:18} {q_len:>6} {ctx:>5} {seq_lens[i]:>8}  {pages}")
+    print(f"\n  query_start_loc {qsl}   (request i = rows qsl[i]:qsl[i+1])")
+    print(f"  cu_seqlens_k    {cu_k}   (prefix sum of seq_lens)")
+    print(f"  slot_mapping    {slots[:6]}{' ...' if len(slots) > 6 else ''}")
+
+    # The layer writes this step's K/V into the pages, then attends.
+    k_cache.view(-1, Hkv, D).index_copy_(0, slot_mapping, torch.cat(k_new))
+    v_cache.view(-1, Hkv, D).index_copy_(0, slot_mapping, torch.cat(v_new))
+
+    out_ref = torch_ref_attention(q, k_cache, v_cache, meta, scale)
+    out_fa = flash_attention(q, k_cache, v_cache, meta, scale)
+
+    same = torch.allclose(out_ref.float(), out_fa.float(), atol=2e-2, rtol=2e-2)
+    print("Matches:", same)
 
 ATTENTION_BACKENDS = {"flash_attn": flash_attention, "torch": torch_ref_attention}
 ATTN_META: AttnMetadata | None = None
 ATTN_FN = flash_attention
+
+
+class RMSNorm(nn.Module):
+    """
+    Example = [1,2,3]
+    Step 1 : Compute Square = [1,4,9]
+    Step 2 : Compute Mean = 4.667
+    Step 3 : Compute 1/sqrt(4.667) = 0.463
+    Step 4 : Multiply with initial = [1,2,3]*0.463 = [0.463,0.926,1.389]
+    Step 5 : Multiply with weights (Parameter) 
+    Layer Norm = Center + Scale
+    RMSNorm = Scale Only (less operations and works better for Large Language Models)
+    """
+    def __init__(self, dim, eps):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x):
+        xf = x.float()
+        return (xf*torch.rsqrt(xf.pow(2).mean(-1,keepdim=True) + self.eps)*self.weight.float()).to(x.dtype)
+
+def rotary(x,cos,sin):
+    x1, x2 = x.float().chunk(2, dum=-1)
+    cos, sin = cos[:,None], sin[:,None]
+    return torch.cat([x1*cos-x2*sin,x2*cos+x1*sin],-1).to(x.dtype)
+
+class Attention(nn.Module):
+    """
+    Group Query Attention
+    """
+    def __init__(self, cfg, layer_idx: int):
+        super().__init__()
+        self.H = cfg.num_attention_heads
+        self.Hkv = cfg.num_key_value_heads
+        self.D = getattr(cfg,"heads_dim",None) or cfg.hidden_size//self.H
+
+        qkv_bias = getattr(cfg, "attention_bias", False) or cfg.model_type=="qwen2"
+        self.q_proj = nn.Linear(cfg.hidden_size, self.H*self.D,bias = qkv_bias)
+        self.k_proj = nn.Linear(cfg.hidden_size,self.Hkv*self.D,bias = qkv_bias)
+        self.v_proj = nn.Linear(cfg.hidden_size,self.Hkv*self.D, bias = qkv_bias)
+        self.o_proj = nn.Linear(self.H*self.D, cfg.hidden_size,bias=False)
+
+        self.qk_norm = cfg.model_type == "qwen3"
+        if self.qk_norm:
+            self.q_norm = RMSNorm(self.D, cfg.rms_norm_eps)
+            self.k_norm = RMSNorm(self.D,cfg.res_norm_eps)
+
+        self.layer_idx = layer_idx
+        self.kv_cache: torch.Tensor | None = None # [2,num_blocks,block_size,Hkv,D]
+
+    def forward(self, x, cos, sin):
+        T = x.shape[0]
+        q = self.q_proj(x).view(T,self.H, self.D)
+        k = self.k_proj(x).view(T,self.Hkv,self.D)
+        v = self.v_proj(x).view(T,self.Hkv,self.D)
+
+        if self.qk_norm:
+            q, k = self.q_norm(q), self.k_norm(k)
+        q,k = rotary(q,cos=cos,sin=sin)
+
+        meta = ATTN_META
+        if meta is None:
+            return self.o_proj(q.reshape(T,-1)*0)
+        k_cache, v_cache = self.kv_cache[0], self.kv_cache[1] #type: ignore
+        n = meta.slot_mapping.shape[0]
+        k_cache.view(-1,self.Hkv, self.D).index_copy_(0,meta.slot_mapping,k[:n])
+        v_cache.view(-1,self.Hkv,self.D).index_copy_(0,meta.slot_mapping,v[:n])
+        out = ATTN_FN(q[:n],k_cache=k_cache,meta,self.D**-0.5) #type: ignore
+        return self.o_proj(out.reshape(n,-1))
+
+class MLP(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.gate_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=False)
+
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+class DecoderLayer(nn.Module):
+    def __init__(self, cfg, i):
+        super().__init__()
+        self.self_attn = Attention(cfg, i)
+        self.mlp = MLP(cfg)
+        self.input_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+
+    def forward(self, x, cos, sin):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin)
+        return x + self.mlp(self.post_attention_layernorm(x))
+
+
+class Model(nn.Module):
+    def __init__(self, cfg, max_position: int):
+        super().__init__()
+
+        self.cfg = cfg
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+
+        self.layers = nn.ModuleList(DecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers))
+        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.tie = getattr(cfg, "tie_word_embeddings", False)
+
+        if not self.tie:
+            self.lm_head = nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+
+        # RoPE table indexed by absolute position
+        rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
+        assert rope.get("rope_type", "default") == "default", "only plain RoPE in this tutorial"
+        
+        theta = getattr(cfg, "rope_theta", None) or rope.get("rope_theta", 10000.0)
+        D = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+
+        inv_freq = 1.0 / theta ** (torch.arange(0, D, 2, dtype=torch.float64) / D)
+        freqs = torch.outer(torch.arange(max_position, dtype=torch.float64), inv_freq)
+        self.register_buffer("cos", freqs.cos().float(), persistent=False)
+        self.register_buffer("sin", freqs.sin().float(), persistent=False)
+
+    def forward(self, input_ids, positions):
+        cos, sin = self.cos[positions], self.sin[positions]
+        x = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            x = layer(x, cos, sin)
+        return self.norm(x)
+
+    def logits(self, hidden):
+        w = self.embed_tokens.weight if self.tie else self.lm_head.weight
+        return (hidden @ w.t()).float()
+
+
+def load_model(name: str, dtype, max_position: int):
+    """quick helper method to load weights into our model"""
+    path = name if os.path.isdir(name) else snapshot_download(
+        name, allow_patterns=["*.json", "*.safetensors", "tokenizer*", "*.txt"])
+    cfg = AutoConfig.from_pretrained(path)
+    torch.set_default_dtype(dtype)
+    with torch.device("cuda"):
+        model = Model(cfg, max_position)
+    torch.set_default_dtype(torch.float32)
+    params = dict(model.named_parameters())
+    with torch.no_grad():
+        for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+            with safe_open(f, "pt", device="cuda") as fh:
+                for key in fh.keys():
+                    name_ = key.removeprefix("model.")
+                    if name_ in params:
+                        params[name_].copy_(fh.get_tensor(key))
+    return model.eval()
+
+def sample(logits,params):
+    greedy = logits.argmax(axis=-1)
+    if all(p.temperature ==0 for p in params):
+        return greedy.tolist()
+    dev = logits.device()
+    temp = torch.tensor([p.temperature or 1.0 for p in params], device=dev)
+    logits = logits/temp[:,None] # B*V/B*1
+    V = logits.shape[-1]
+    top_k = torch.tensor([p.top_k if p.top_k>0 else V for p in params],device=dev)
+    top_p = torch.tensor([p.top_p for p in params],device=dev)
+    sorted_logits, idx = logits.sort(-1,descending=True)
+    ranks = torch.arange(V,device=dev)[None,:]
+    probs = sorted_logits.softmax(axis=-1)
+    drop = (ranks>=top_k[:,None]) | (probs.cumsum(-1)-probs > top_p[:,None])
+    sorted_logits = sorted_logits.masked_fill(drop,float("inf"))
+    probs = torch.empty_like(logits).scatter_(-1, idx, sorted_logits).softmax(-1)
+    # Gumbel-max: argmax(log p + Gumbel(0,1)) ~ Categorical(p).
+    # G = -log Exp(1), so argmax(p / Exp(1)) is the same thing.
+    gumbel = -torch.empty_like(probs).exponential_().log()
+    sampled = (probs.log() + gumbel).argmax(-1)
+
+    # if we wanted some samples to be greedy decode we replace that here
+    is_greedy = torch.tensor([p.temperature == 0 for p in params], device=dev)
+    
+    return torch.where(is_greedy, greedy, sampled).tolist()
     
 def main():
     ap = argparse.ArgumentParser()
@@ -415,6 +755,12 @@ def main():
     ap.add_argument("--bench-raw",action="store true",help="bench use the raw instruction")
     ap.add_argument("--seed",type=int,default=0)
     a = ap.parse_args()
+    if a.command == 'kv-demo':
+        kv_cache_demo()
+        return
+    if a.command == 'attn-demo':
+        attention_demo()
+        return
 
 if __name__ == '__main__':
     main()
