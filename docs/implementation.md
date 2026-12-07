@@ -1,61 +1,166 @@
 # Current implementation documentation
 
-## Scope
-
-This document records the implementation currently present in the root `serve.py` as of December 4, 2026. The file describes a small vLLM-style inference engine in its module docstring, but the code currently implements only configuration/data structures, KV-cache management, a scheduler draft, attention helper functions, and CLI argument parsing. Model loading, token generation, and the OpenAI-compatible HTTP server are not implemented in the file yet.
+This document records the implementation currently present in the root
+[`serve.py`](../serve.py). It distinguishes implemented demos and building
+blocks from behavior that is only declared or remains incomplete.
 
 ## Components
 
 ### Configuration
 
-`Config` collects model and runtime settings: model identifier, dtype, maximum sequence length, attention backend, Triton kernel use, KV block size, batching limits, GPU memory fraction, prefix caching, CUDA graphs, seed, tensor parallelism, expert parallelism, and the P2P all-reduce option.
+`Config` holds model and runtime settings: model identifier, dtype, maximum
+sequence length, attention backend, Triton-kernel use, KV block size, batching
+limits, GPU memory fraction, prefix caching, CUDA graphs, seed, tensor
+parallelism, expert parallelism, and P2P all-reduce.
 
-During initialization it attempts to fall back when FlashAttention or Triton kernels are unavailable, sets a backend-dependent default block size, disables CUDA graphs for the torch reference backend, and asserts the tensor-parallel size does not exceed visible CUDA devices. There is an unresolved reference to `TRITON_KERNELS_AVAILABLE`; no declaration or import for it appears in `serve.py`.
+During initialization it:
+
+- falls back from FlashAttention to the torch backend if FlashAttention is
+  unavailable;
+- warns and falls back if Triton kernels are unavailable;
+- chooses a block size of 256 for FlashAttention or 16 for the other
+  backends;
+- disables CUDA graphs for the torch reference backend;
+- asserts that tensor-parallel size does not exceed visible CUDA devices.
+
+The source references `TRITON_KERNELS_AVAILABLE`, but this symbol is not
+defined or imported in `serve.py`.
 
 ### Sampling parameters and requests
 
-`SamplingParams` holds temperature, top-p, top-k, maximum generated tokens, and EOS behavior. `Request` stores an ID, the prompt and accumulated token IDs, sampling parameters, computed-token counters, pending decode bookkeeping, KV block IDs and hashes, cache-hit information, logprobs, finish state, and preemption/chunked-prefill flags. Its `num_tokens` and `output_ids` properties derive the current sequence size and generated-token suffix.
+`SamplingParams` holds temperature, top-p, top-k, maximum output tokens, and
+EOS behavior. `Request` stores a request ID, prompt and accumulated token IDs,
+sampling parameters, computed-token counters, pending decode bookkeeping, KV
+block IDs and hashes, cache-hit information, logprobs, finish state, and
+preemption/chunked-prefill flags.
+
+`num_tokens` returns prompt-plus-generated token count. `output_ids` returns
+the generated-token suffix.
 
 ### Paged KV cache and prefix reuse
 
-`KVcacheManager` maintains a free-block ordered dictionary, per-block reference counts, a block-to-hash list, and a hash-to-block index. Block zero is excluded from the initial free pool. Request token sequences are hashed in full-block chunks, with each hash including the preceding block hash so that a block hash represents its prefix context.
+`KVcacheManager` maintains an ordered free-block pool, per-block reference
+counts, block hashes, and a hash-to-block index. Block zero is reserved.
 
-When caching is enabled, `find_cached_prefix` returns the matching leading full blocks, excluding the last potentially incomplete block. `allocate` is intended to retain cached blocks and take additional blocks from the free pool. Full blocks can be registered for future lookup. `free_request` decrements block reference counts and returns unreferenced blocks to the pool.
+Token sequences are hashed in complete blocks, including the preceding block
+hash so that a hash represents a block's prefix context.
+`find_cached_prefix` returns the longest matching leading full blocks.
+`allocate` retains cached blocks and takes additional blocks from the free
+pool. `_register_full_blocks` publishes complete request blocks for future
+prefix lookup. `free_request` decrements references and returns unreferenced
+blocks to the pool.
+
+The cache demo in `kv_cache_demo()` is intended to exercise synthetic
+chunked-prefill, decode, shared-prefix, free, and eviction paths. It currently
+fails at `allocate` calls that omit the required `cached` argument.
 
 ### Scheduler
 
-`Scheduler` keeps waiting requests in a deque and active requests in a list. `schedule` uses `max_num_batched_tokens` as the per-step token budget. It first attempts to advance active requests; on allocation pressure it removes a running request from the end, frees its blocks, resets its computed-token count, and returns it to the waiting queue. If no preemption occurred, the scheduler admits waiting requests up to `max_num_seqs`, looks for cached prefix blocks, and schedules as many tokens as fit the remaining budget. The resulting plan is represented by `ScheduledRequest` objects, and scheduled token counts are added to each request's `num_computed_tokens`.
+`Scheduler` keeps waiting requests in a deque and active requests in a list.
+`schedule`:
 
-`finish` is intended to remove a request and release its cache blocks. Its current implementation has a parameter/name mismatch and cannot correctly assign the finish reason as written.
+- uses `max_num_batched_tokens` as a per-step token budget;
+- advances active requests;
+- preempts a running request under allocation pressure;
+- admits waiting requests up to `max_num_seqs`;
+- finds cached prefix blocks;
+- returns `ScheduledRequest` entries for the batch.
+
+The scheduler advances `num_computed_tokens` for scheduled entries.
+`Scheduler.finish` is intended to remove a request and release its blocks, but
+its `reson` parameter and undefined `reason` assignment are source defects.
 
 ### Attention metadata and backends
 
-`AttnMetadata` describes packed query boundaries, key cumulative lengths, block tables, sequence counts and lengths, and CPU-side sequence boundaries. `torch_ref_attention` loops over sequences, gathers key/value blocks from the cache, expands KV heads to match query heads, creates a causal mask, and invokes `torch.nn.functional.scaled_dot_product_attention`.
+`AttnMetadata` describes packed query boundaries, key cumulative lengths,
+block tables, sequence counts and lengths, and CPU-side boundaries.
 
-`flash_attention` forwards packed query/key metadata and the block table to `flash_attn_varlen_func`. Import failure is handled by setting `FLASH_ATTN_AVAILABLE` to false. `ATTENTION_BACKENDS` maps the names `flash_attn` and `torch` to these functions. The configured `triton` backend has no implementation or entry in that mapping in this file.
+`torch_ref_attention` loops over sequences, gathers key/value blocks, expands
+KV heads for grouped-query attention, constructs a causal mask, and calls
+`torch.nn.functional.scaled_dot_product_attention`.
 
-Module globals `ATTN_META` and `ATTN_FN` appear intended to hold active attention metadata and a selected function. `ATTN_FN` defaults to `flash_attention`; no code in the file updates either global or dispatches a model layer through the mapping.
+`flash_attention` calls `flash_attn_varlen_func` with packed sequence metadata
+and the block table. Import failure sets `FLASH_ATTN_AVAILABLE` to false.
+`ATTENTION_BACKENDS` maps `flash_attn` and `torch` to these functions. There
+is no `triton` attention implementation or mapping entry.
 
-### Command-line interface
+The module globals `ATTN_META` and `ATTN_FN` hold active attention metadata
+and the selected function. `ATTN_FN` defaults to `flash_attention`. No startup
+path updates these globals or dispatches the model through
+`ATTENTION_BACKENDS`.
 
-`main()` declares commands `serve`, `generate`, `kv-demo`, `attn-demo`, and `bench`, along with model, port, prompt, sampling, backend, scheduling, cache, graph, and benchmark options. It only parses the arguments. No command-specific behavior follows argument parsing, so these commands do not yet serve requests, generate text, run demos, or run benchmarks.
+`attention_demo()` is intended to build a synthetic CUDA batch and compare the
+torch and FlashAttention implementations. It assumes CUDA and uses a
+FlashAttention block-table shape, but its constructor currently uses mismatched
+field names and its attention implementations contain unresolved defects.
 
-## Intended flow represented by the existing pieces
+### Transformer model and sampling
 
-The data structures suggest this lifecycle: a caller creates `Request` objects with `SamplingParams`; `Scheduler.add` places them in the waiting queue; `schedule` checks for cached prefix blocks and obtains KV blocks through `KVcacheManager`; the resulting `ScheduledRequest` batch would be sent to model execution; an attention backend would use `AttnMetadata` to read the paged cache; completed requests would be removed with `Scheduler.finish` and their blocks released. The model execution, token sampling, HTTP endpoint handling, and calls connecting these stages are absent from `serve.py` at present.
+`RMSNorm` implements root-mean-square normalization. `Attention` implements
+grouped-query projections, optional Q/K normalization for Qwen3, RoPE, KV-cache
+slot writes, and attention dispatch. `MLP` implements the gated-SiLU MLP.
+`DecoderLayer` combines residual attention and MLP blocks, and `Model` adds
+embeddings, decoder layers, final normalization, tied or untied output
+weights, and a RoPE table.
 
-## Current implementation gaps and code issues
+`load_model` downloads or opens a local Hugging Face model directory, creates
+`Model` on CUDA, and copies matching `.safetensors` tensors. It is suitable for
+plain Llama-style architectures represented by the implemented class.
 
-- `TRITON_KERNELS_AVAILABLE` is used by `Config.__post_init__` but is not defined in this file.
-- `KVcacheManager.ref_cnt` and `block_hash` are initialized with `block_size` entries, although the constructor receives `num_blocks`; later accesses use block IDs, so these arrays appear dimensioned by the wrong value.
-- `KVcacheManager.allocate` compares `need + reclaim` (an integer) to `self.free` (an `OrderedDict`) instead of the number of free blocks. It also declares `cached` as a required argument, while the scheduler calls `allocate(req, n)` for running requests.
-- `KVcacheManager.allocate` computes total token occupancy using `num_computed_tokens + cached block tokens + new tokens`. The relationship between those terms should be reviewed when repairing scheduler allocation, since admission sets the computed count from cached blocks.
-- `Scheduler.finish` accepts `reson` but assigns `reason`, which is undefined.
-- `torch_ref_attention` uses `meta.num_seq`, while the dataclass field is named `num_seqs`; it also assigns `bs = k_cache[1]`, which is a tensor, where the code appears to need the cache block size dimension.
-- `flash_attention` spells the argument `cu_seglens_q`; the FlashAttention API may expect `cu_seqlens_q`. The installed API/version should be checked when this backend is implemented.
-- The argparse declarations use malformed values such as `action='store true'` and `action="store true"`; argparse expects `store_true`.
-- The parser option `-gpu-memory-utilization` uses a single leading hyphen rather than the other options' double-hyphen style.
-- The default CLI attention backend is `flash-attn`, but the choices are `flash_attn` and `torch`, so parsing defaults may conflict with declared choices.
-- The `main()` parser currently never constructs `Config` or dispatches any of the declared commands. The advertised serving, generation, demo, and benchmark flows are not yet present.
+`sample` implements greedy decoding plus temperature, top-k, top-p, and
+Gumbel-max sampling. It is not called by a serving or generation loop.
 
-These are observations of the current source, not claims that the features are complete or operational. The project README currently contains only a one-line description and does not add further implementation details.
+## Command-line interface
+
+`main()` declares:
+
+- `serve`: start the server;
+- `generate`: run one text-generation request;
+- `kv-demo`: run the synthetic KV-cache demonstration;
+- `attn-demo`: run the synthetic attention demonstration;
+- `bench`: run the benchmark.
+
+At present, `main()` dispatches only `kv-demo` and `attn-demo`. Parsing
+`serve`, `generate`, or `bench` returns without starting or running the
+associated implementation.
+
+Available options include `--model`, `--port`, `--prompt`, `--max-tokens`,
+`--temperature`, `--attention-backend`, `--max-model-len`,
+`--max-num-seqs`, `--max-num-batched_tokens`, `--seed`, and benchmark options.
+
+The CLI has several source defects:
+
+- boolean flags use `action='store true'` or `action="store true"` instead of
+  `action='store_true'`;
+- `-gpu-memory-utilization` uses a single leading hyphen;
+- the default attention backend is `flash-attn`, while choices use
+  `flash_attn`;
+- `main()` never constructs `Config` or dispatches `serve`, `generate`, or
+  `bench`.
+
+## Source defects and incomplete paths
+
+- `TRITON_KERNELS_AVAILABLE` is used but never declared.
+- `KVcacheManager.ref_cnt` and `block_hash` are sized with `block_size`
+  instead of `num_blocks`, even though block IDs can range through
+  `num_blocks - 1`.
+- `KVcacheManager.allocate` compares `need + reclaim` to `self.free`, an
+  `OrderedDict`, instead of `self.free`'s length. It also requires the
+  `cached` argument even though the scheduler's running-request call omits it.
+- `Scheduler.finish` uses `reson` but assigns `reason`, which is undefined.
+- `torch_ref_attention` uses `meta.num_seq` while the dataclass field is
+  `num_seqs`, and it assumes `k_cache[1]` is the page block size.
+- `flash_attention` uses `cu_seglens_q` as a keyword while the dataclass field
+  is `query_start_loc`; this code is not wired into a working model path.
+- `Attention.forward` contains an invalid positional/keyword argument call:
+  `ATTN_FN(q[:n], k_cache=k_cache, meta, ...)`.
+- `attn-demo` constructs `AttnMetadata` with `seq_lens_loc_cpu` and
+  `query_start_loc_cpu`, but the constructor fields are named
+  `query_start_loc_cpu` and `seq_lens_loc_cpu`; one call in the source uses
+  differently named arguments and is not a complete runnable path.
+- `sample` uses `logits.device()`; PyTorch tensors expose `.device` as an
+  attribute, not a method.
+- `attention_backend` is named inconsistently as `triton`, `flash_attn`, and
+  `flash-attn`.
+- No FastAPI app, OpenAI-compatible routes, request server, text-generation
+  loop, or benchmark loop is implemented.

@@ -1,6 +1,8 @@
 # `serve.py` UML and method relationships
 
-This diagram describes the code currently present in the root `serve.py`. Solid associations show stored references or direct ownership; dashed dependencies show calls or usage. Module-level functions and globals are included because they form part of the script's execution and attention path.
+This diagram describes the code currently present in
+[`serve.py`](../serve.py). Solid associations show stored references or direct
+ownership; dashed dependencies show calls or usage.
 
 ```mermaid
 classDiagram
@@ -110,6 +112,52 @@ classDiagram
     class ATTN_FN {
         <<module global>>
     }
+    class RMSNorm {
+        +weight: Parameter
+        +forward(x)
+    }
+    class Attention {
+        +H: int
+        +Hkv: int
+        +D: int
+        +q_proj: Linear
+        +k_proj: Linear
+        +v_proj: Linear
+        +o_proj: Linear
+        +kv_cache: Tensor
+        +forward(x, cos, sin)
+    }
+    class MLP {
+        +gate_proj: Linear
+        +up_proj: Linear
+        +down_proj: Linear
+        +forward(x)
+    }
+    class DecoderLayer {
+        +self_attn: Attention
+        +mlp: MLP
+        +forward(x, cos, sin)
+    }
+    class Model {
+        +embed_tokens: Embedding
+        +layers: ModuleList
+        +norm: RMSNorm
+        +lm_head: Linear
+        +forward(input_ids, positions)
+        +logits(hidden)
+    }
+    class kv_cache_demo {
+        <<function>>
+    }
+    class attention_demo {
+        <<function>>
+    }
+    class load_model {
+        <<function>>
+    }
+    class sample {
+        <<function>>
+    }
 
     Request --> SamplingParams : stores generation settings
     Scheduler --> Config : reads scheduling limits
@@ -124,8 +172,25 @@ classDiagram
     ATTENTION_BACKENDS ..> flash_attention : maps "flash_attn"
     ATTN_META ..> AttnMetadata : optional metadata slot
     ATTN_FN ..> flash_attention : default function value
+    Attention --> ATTN_META : reads active metadata
+    Attention --> ATTN_FN : dispatches attention
+    Attention --> KVcacheManager : concepts share paged cache state
+    DecoderLayer --> Attention : owns
+    DecoderLayer --> MLP : owns
+    DecoderLayer --> RMSNorm : uses input and post-attention norms
+    Model --> DecoderLayer : owns layers
+    Model --> RMSNorm : owns final norm
+    load_model ..> Model : constructs and loads
+    kv_cache_demo ..> KVcacheManager : creates and exercises
+    kv_cache_demo ..> Request : creates synthetic requests
+    attention_demo ..> AttnMetadata : creates metadata
+    attention_demo ..> torch_ref_attention : compares
+    attention_demo ..> flash_attention : compares
+    sample ..> SamplingParams : reads generation settings
     main ..> Config : not connected in current code
     main ..> Scheduler : not connected in current code
+    main ..> kv_cache_demo : dispatches
+    main ..> attention_demo : dispatches
 ```
 
 ## Method and function connections
@@ -148,8 +213,18 @@ classDiagram
 | `Scheduler.finish(req, reason)` | `running`, `waiting`, `KVcacheManager.free_request`, `Request` | Removes a request and releases its KV blocks. As written, it has a misspelled parameter (`reson`) and assigns from an undefined name (`reason`). |
 | `torch_ref_attention(q, k_cache, v_cache, meta, scale)` | PyTorch SDPA, `AttnMetadata` | Reference implementation: unpacks block-table KV data, expands KV heads for grouped-query attention, applies a causal mask, and computes scaled dot-product attention. |
 | `flash_attention(q, k_cache, v_cache, meta, scale)` | `flash_attn_varlen_func`, `AttnMetadata` | Calls FlashAttention's variable-length function using packed query/key lengths and the page table. |
-| `main()` | `argparse` | Declares a command and CLI options and parses them. It does not create a `Config`, load a model, start an HTTP server, or execute the parsed command. |
+| `Attention.forward(x, cos, sin)` | `ATTN_META`, `ATTN_FN`, KV cache | Writes a step's key/value slots and dispatches attention. As written, the call to `ATTN_FN` mixes an invalid positional argument after a keyword argument. |
+| `Model.forward(input_ids, positions)` | embeddings, decoder layers, RoPE buffers | Runs the transformer and returns the final hidden state. |
+| `Model.logits(hidden)` | embedding or LM head weights | Computes float logits by multiplying hidden states by output weights. |
+| `load_model(name, dtype, max_position)` | `huggingface_hub`, `safetensors`, `AutoConfig`, `Model` | Downloads or opens a model directory and copies matching safetensors weights onto CUDA. |
+| `sample(logits, params)` | `SamplingParams`, PyTorch distributions | Implements greedy, temperature, top-k, and top-p sampling. Its `logits.device()` call is invalid and should be `logits.device`. |
+| `kv_cache_demo()` | `KVcacheManager`, `Request` | Runs synthetic allocation and eviction demonstrations. |
+| `attention_demo()` | CUDA tensors, `AttnMetadata`, both attention backends | Builds a synthetic batch and compares attention outputs. The constructor call currently uses mismatched field names. |
+| `main()` | `argparse`, demo functions | Declares commands and options, dispatches the two demo functions, and otherwise does not create a `Config`, start an HTTP server, or run generation/benchmark code. |
 
 ## Current execution path
 
-Running the file calls `main()` and parses CLI arguments. The scheduling, cache, and attention components are defined but are not wired into an inference or HTTP-serving path in the current file. `ATTENTION_BACKENDS`, `ATTN_META`, and `ATTN_FN` are module-level routing/state placeholders; only the mapping and default function value are assigned here.
+Running the file calls `main()` and parses CLI arguments. It dispatches
+`kv-demo` and `attn-demo`; `serve`, `generate`, and `bench` are not implemented.
+The scheduling, cache, transformer, and attention components are defined but
+not wired into a complete inference or HTTP-serving path.
