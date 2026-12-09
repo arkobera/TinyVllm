@@ -947,6 +947,123 @@ class ModelRunner:
         
         return num_blocks
     
+
+    def _prepare(self, batch, pad_to, for_graph=False):
+        bs = self.cfg.block_size
+        ids, pos, slots, logit_rows = [], [], [], []
+        qsl, seq_lens = [0], []
+        bt = np.zeros((max(len(batch), pad_to), self.max_blocks_per_seq),dtype=np.int32)
+
+        for i, s in enumerate(batch):
+            start, n = s.num_computed, s.num_new          # already-have-KV, this-step queries
+            p = np.arange(start, start + n)               # absolute positions = q_pos
+            blocks = np.asarray(s.req.block_ids)          # what are these requests block_ids
+
+            # pack together each batch into a single stream
+            ids.extend(s.req.token_ids[start:start + n])  # packed input ids
+            # position embeds restart from 0 for every sample
+            pos.extend(p.tolist())                        # RoPE / causal positions
+
+            # slot = page * bs + offset, destination of index_copy_ for each new token
+            slots.extend((blocks[p // bs] * bs + p % bs).tolist())
+
+            qsl.append(qsl[-1] + n)                       # request i owns q[qsl[i]:qsl[i+1]]
+            seq_lens.append(start + n)                    # kv_len after this step's write
+            bt[i, : len(blocks)] = blocks                 # page-table row
+            logit_rows.append(qsl[-1] - 1)                # last packed row -> sample logits here
+
+        # Dummy decode reqeuests so T and B match the captured graph, 
+        # slot 0 writes into the null page, outputs are never sampled
+        # when doing graph capture, we dont pass in data, just padding
+        # so all our q_len = 1 for all cases, which is the case of our
+        # deocding anyway, so our graph capture will optimize the decoding 
+        # cases for us
+        for _ in range(len(batch), pad_to):
+            ids.append(0), pos.append(0), slots.append(0)
+            qsl.append(qsl[-1] + 1), seq_lens.append(1)
+
+        T, B = len(ids), len(seq_lens)
+
+        # persistent buffers: fixed addresses for CUDA graphs
+        self.input_ids[:T].copy_(torch.tensor(ids))
+        self.positions[:T].copy_(torch.tensor(pos))
+        self.slot_mapping[:T].copy_(torch.tensor(slots))
+        self.query_start_loc[: B + 1].copy_(torch.tensor(qsl))
+        self.cu_seqlens_k[: B + 1].copy_(torch.tensor([0] + np.cumsum(seq_lens).tolist()))
+        self.block_table[:B].copy_(torch.from_numpy(bt))
+
+        # build the attn metadata
+        max_seq = self.cfg.max_model_len if for_graph else max(seq_lens)
+
+        meta = AttnMetadata(
+            self.slot_mapping[:T],
+            self.query_start_loc[: B + 1],
+            self.cu_seqlens_k[: B + 1],
+            self.block_table[:B],
+            B,
+            max(s.num_new for s in batch) if batch else 1,  # max_query_len
+            max_seq,
+            qsl, seq_lens,                                  # host copies for torch_ref
+        )
+        return T, meta, logit_rows
+
+    @torch.inference_mode()
+    def graph_sizes(self):
+        # decode graph bucket sizes. Finegrained at bottom (1, 2, 4)
+        # where small batches are common, then every 8 upto max_num_seqs, 
+        # a live batch of N picks the smallest bucket >= N and pads the
+        # rest with dummy 1 token requests on the null page
+        sizes = [1, 2, 4] + list(range(8, self.cfg.max_num_seqs + 1, 8))
+        return [s for s in sizes if s <= self.cfg.max_num_seqs]     
+
+
+    @torch.inference_mode()
+    def capture_cuda_graphs(self):
+        """
+        A CUDA graph records kernel launches, and the exact buffer
+        addresses they use, not the python call. Replay is just to fire 
+        that list of kernels on those buffers again. 
+
+        When running an op though, the very first call typically has more 
+        overhead (like a cuBLAS workspace for this GEMM, scratch memory
+        to store operation outputs, etc...) The second call just reuses those
+        though, so we always run a single dummy call for that initial allocation
+        followed up by capturing the second call. 
+        """
+        global ATTN_META
+        t = time.time()
+
+        # One workspace pool for every graph. Separate pools would each reserve
+        # their own peak activation slab, sharing means we pay about max(peaks) 
+        # rather than the sum of all our peaks
+        pool = torch.cuda.graph_pool_handle()
+
+        # Largest first, the first capture allocates the worst case scenario pool
+        # and smaller graphs attach to that pool instead of growing it
+        for bsz in reversed(self.graph_sizes()):
+
+            # No real requests, pad_to=bsz dummy decode rows (q_len=1, slot 0).
+            # T = B = bsz is now a compile-time constant for this graph.
+            # for_graph=True bakes max_seq_len = max_model_len into metadata.
+            T, meta, _ = self._prepare([], pad_to=bsz, for_graph=True)
+            ATTN_META = meta
+
+            # Warm-up on the same persistent buffers the graph will use.
+            # Pays every lazy workspace alloc for this (T, B, max_seqlen).
+            self.model(self.input_ids[:T], self.positions[:T])
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=pool):
+                # Recording: kernels only. input_ids / positions / ATTN_META
+                # slices are captured by address. Next step we copy_ new
+                # tokens into that same storage and replay.
+                out = self.model(self.input_ids[:T], self.positions[:T])
+
+            # output is the captured output buffer, replay overwrites it in place
+            self.graphs[bsz] = (g, out)
+
+        print(f"[tinyserve] captured {len(self.graphs)} decode CUDA graphs in {time.time() - t:.1f}s")        
+
     
 def main():
     ap = argparse.ArgumentParser()
