@@ -730,6 +730,223 @@ def sample(logits,params):
     is_greedy = torch.tensor([p.temperature == 0 for p in params], device=dev)
     
     return torch.where(is_greedy, greedy, sampled).tolist()
+
+
+@dataclass
+class PackedBatch:
+    """One step's inputs as plain host data (see ModelRunner._pack)"""
+    ids: list[int]           # [T] token ids, all requests packed
+    pos: list[int]           # [T] absolute positions
+    slots: list[int]         # [T] KV cache slot each new token is written to
+    qsl: list[int]           # [B+1] query start offsets
+    seq_lens: list[int]      # [B] kv_len per request after this step
+    bt: np.ndarray           # [B, max_blocks] block table
+    logit_rows: list[int]    # rows of the output we sample from
+    max_query_len: int
+    fill_rows: list[int]     # input rows holding a placeholder token (see Request.pending) ...
+    fill_src: list[int]      # ... and where its real id sits in prev_tokens
+
+
+class ModelRunner:
+    """
+    Make the schedulers decisions into GPU tensors and run the model
+    """
+
+    def __init__(self, cfg):
+
+        self.cfg = cfg
+        torch.manual_seed(cfg.seed)
+
+        # Memory other processes may hold on this GPU measured before we allocate anything
+        # or run any forward pass 
+        free, total = torch.cuda.mem_get_info()
+        self.used_by_others = total - free
+
+        t = time.time()
+        self.model = load_model(
+            cfg.model, cfg.dtype, cfg.max_model_len, TP_RANK, TP_SIZE, cfg.expert_parallel
+        )
+        if TP_RANK == 0:
+            print(f"[tinyserve] model weights: {torch.cuda.memory_allocated() / 2**30:.2f} GiB"
+                  f"{' per GPU' if TP_SIZE > 1 else ''}, loaded in {time.time() - t:.1f}s")
+
+        # get the model config
+        mc = self.model.cfg
+
+        # MoE layers, if any. The reference expert loop syncs with the host for
+        # every expert, which a CUDA graph can't record, so it runs eagerly
+        self.moe = [l.mlp for l in self.model.layers if isinstance(l.mlp, SparseMoE)]
+        if self.moe and not cfg.use_triton_kernels and cfg.use_cuda_graphs:
+            if TP_RANK == 0:
+                warnings.warn("MoE with --no-triton-kernels uses the python expert loop, "
+                              "which can't be CUDA graphed: running decode eagerly")
+            cfg.use_cuda_graphs = False
+
+        # Get metadata (per GPU: with tensor parallel these are already divided by tp)
+        self.H, self.Hkv = mc.num_attention_heads, mc.num_key_value_heads
+        self.D = getattr(mc, "head_dim", None) or mc.hidden_size // self.H
+        self.num_layers = mc.num_hidden_layers
+        ATTENTION_BACKENDS = {
+            "flash_attn": flash_attention,
+            "torch": torch_ref_attention,
+            "triton": triton_attention,
+        }
+
+        global ATTN_FN, TRITON_KERNELS, TP_P2P
+        ATTN_FN = ATTENTION_BACKENDS[cfg.attention_backend]
+        TRITON_KERNELS = cfg.use_triton_kernels
+
+        if TP_SIZE > 1 and cfg.p2p_all_reduce:
+            if tc.P2PAllReduce.supported(TP_SIZE):
+                TP_P2P = tc.P2PAllReduce(TP_CPU_GROUP, TP_RANK, TP_SIZE, 
+                                         max_elems=cfg.max_num_batched_tokens * mc.hidden_size)
+                if TP_RANK == 0:
+                    print(f"[tinyserve] P2P all-reduce tuned: {TP_P2P.tuning}")
+            elif TP_RANK == 0:
+                warnings.warn("GPUs can't access each other's memory (no P2P), or this torch has no "
+                              "symmetric memory: using NCCL all-reduce")
+                
+        # set max blocks per sequence (if our model supports lens upto 1024, and our
+        # block size is 256, we can have at most 4 blocks)
+        self.max_blocks_per_seq = -(-cfg.max_model_len // cfg.block_size)
+        # Build persistent buffers for cuda graphs
+        N, S = cfg.max_num_batched_tokens, cfg.max_num_seqs
+
+        # helper method to create an input with a given shape
+        z = lambda *shape, dt=torch.int32: torch.zeros(*shape, dtype=dt, device="cuda")
+
+        # create some dummy inputs to act as our buffers
+        self.input_ids, self.positions = z(N, dt=torch.int64), z(N, dt=torch.int64)
+        self.slot_mapping = z(N, dt=torch.int64)
+        self.query_start_loc, self.cu_seqlens_k = z(S + 1), z(S + 1)
+        self.block_table = z(S, self.max_blocks_per_seq)
+
+        # Place to store graphs: ("decode", batch size) or ("mixed", token count)
+        # -> (graph, its output buffer), see capture_cuda_graphs
+        self.graphs: dict[tuple[str, int], tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+
+        # Last step's sampled token ids. They stay on the GPU (the next step's input
+        # ids are copied from here, see _upload) and also go to pinned host memory in
+        # the background, where Engine.step picks them up once they've arrived
+        self.prev_tokens = z(S, dt=torch.int64)
+        self.tokens_host = torch.zeros(S, dtype=torch.int64, pin_memory=True)
+
+    @torch.inference_mode()
+    def autotune_triton(self):
+        """
+        Triton's autotuner benchmarks every candidate config the first time a
+        kernel sees a new shape key, then caches the winner. Trigger all of it
+        here at startup rather than on real requests (where it would stall
+        traffic for seconds) or inside a CUDA graph capture (where the graph
+        would record the benchmark runs)
+        """
+        ### if we are using triton kernels ###
+        if self.cfg.use_triton_kernels:
+            # MoE first, on random routing (every layer has the same shapes, one is enough)
+            if self.moe:
+                tk.autotune_fused_moe(self.moe[0].w13, self.moe[0].w2, self.moe[0].top_k,
+                                      self.cfg.max_num_batched_tokens)
+
+            # run the worst case scenario to trigger autotuning 
+            n = self.cfg.max_num_batched_tokens
+            self.model(self.input_ids[:n], self.positions[:n])
+
+        ### if we are using attention backend 
+        if self.cfg.attention_backend == "triton":
+
+            ### Trigger autotuning for both prefill and decode
+            best = tk.autotune_prefill_attention(self.H, self.Hkv, self.D, self.cfg.block_size,
+                                                 self.cfg.dtype, self.cfg.max_num_batched_tokens)
+            tk.autotune_decode_attention(self.H, self.Hkv, self.D, self.cfg.block_size,
+                                         self.cfg.dtype, self.cfg.max_model_len)
+            
+            if TP_RANK == 0:
+                print(f"[tinyserve] triton attention autotuned (prefill: {best})")
+
+        torch.cuda.synchronize()
+
+    @torch.inference_mode()
+    def allocate_kv_cache(self):
+        """
+        Run the largest possible batch without a cache, measure peak memory 
+        create by the activations and intermediate computations and give
+        the rest to KV (upto the set gpu_memory_utilization)
+        """
+
+        # Ensure our ATTN_META is just None for now
+        global ATTN_META
+        ATTN_META = None
+
+        # Triton kernels autotune on first use, which allocates benchmarking
+        # scratch, so get that out of the way before measuring the peak
+        self.autotune_triton()
+
+        # reset stats
+        torch.cuda.reset_peak_memory_stats()
+
+        # Measure the high-water mark of weights + activations + workspace
+        # for the largest packed step we will ever run.
+        n = self.cfg.max_num_batched_tokens
+        h = self.model(self.input_ids[:n], self.positions[:n])
+
+        # Logits path sized for a full decode batch (one row per seq slot).
+        self.model.logits(h[: self.cfg.max_num_seqs]).float().softmax(-1)   # worst case: fp32 copies of all logits
+
+        # drop the tensor, peak already recorded
+        del h
+
+        # total = whole GPU
+        # free = unused right now
+        # reserved = PyTorch caching allocator arena
+        # other = bytes held by someone else (or untracked)
+        peak = torch.cuda.max_memory_allocated()
+        free, total = torch.cuda.mem_get_info()
+        reserved = torch.cuda.memory_reserved()
+        untracked = max(0, total - free - reserved - self.used_by_others)
+        # Our share of the card, minus what we already use
+        budget = total * self.cfg.gpu_memory_utilization - untracked - peak
+
+        # Never allocate more than is actually free though
+        budget = min(budget, free + reserved - peak)
+
+        # Bytes for one page id across every layer:
+        #   2 (K and V) * L * tokens/page * Hkv * D * 2 bytes (fp16/bf16)
+        bytes_per_block = 2 * self.num_layers * self.cfg.block_size * self.Hkv * self.D * 2
+
+        # Fit as many pages as the budget allows, but never more than
+        # "every seq slot filled to max_model_len" plus page 0 (the null page).
+        num_blocks = min(int(budget // bytes_per_block),
+                         self.cfg.max_num_seqs * self.max_blocks_per_seq + 1)
+
+        # Tensor parallel: every rank must use the same page count, since rank 0's
+        # one block table addresses all of them. Free memory can differ per GPU
+        # so everyone takes the smallest case
+        if TP_SIZE > 1:
+            t = torch.tensor([num_blocks], device="cuda")
+            dist.all_reduce(t, op=dist.ReduceOp.MIN)
+            num_blocks = int(t.item())
+
+        # After reserving page 0, the pool must still hold one max-length sequence.
+        assert (num_blocks - 1) * self.cfg.block_size >= self.cfg.max_model_len, \
+            "not enough GPU memory for even one max_model_len sequence"
+
+        # One tensor per layer: [K|V, page, offset, kv_head, dim].
+        # Same page-id space in every layer, so one block_table serves all of them.
+        for layer in self.model.layers:
+            layer.self_attn.kv_cache = torch.zeros(
+                2, num_blocks, self.cfg.block_size, self.Hkv, self.D,
+                dtype=self.cfg.dtype, device="cuda")
+
+        if TP_RANK == 0:
+            print(f"[tinyserve] KV cache: {num_blocks} blocks x {self.cfg.block_size} tokens = "
+                  f"{num_blocks * self.cfg.block_size:,} tokens "
+                  f"({num_blocks * bytes_per_block / 2**30:.1f} GB{' per GPU' if TP_SIZE > 1 else ''})")
+            # how many requests fit at once if every one used the full context
+            print(f"[tinyserve] maximum concurrency for {self.cfg.max_model_len:,} tokens per request: "
+                  f"{(num_blocks - 1) * self.cfg.block_size / self.cfg.max_model_len:.2f}x")
+        
+        return num_blocks
+    
     
 def main():
     ap = argparse.ArgumentParser()
