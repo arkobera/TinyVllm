@@ -1,0 +1,118 @@
+{
+  "Qwen/Qwen3-0.6B": {
+    "HF static": {
+      "wall s": 93.83116137,
+      "req/s": 1.0657440294,
+      "out tok/s": 57.2091394972,
+      "all tok/s": 1495.5799113115,
+      "p50 done s": 62.098988229,
+      "p90 done s": 89.400006214,
+      "cached %": 0.0
+    },
+    "tinyserve (no prefix cache)": {
+      "wall s": 10.170133321,
+      "req/s": 9.8327127918,
+      "out tok/s": 519.9538524319,
+      "all tok/s": 13790.5763447956,
+      "p50 done s": 7.560232865,
+      "p90 done s": 8.7741362678,
+      "cached %": 0.0
+    },
+    "tinyserve (prefix cache)": {
+      "wall s": 4.93787644,
+      "req/s": 20.2516205529,
+      "out tok/s": 1044.9836205298,
+      "all tok/s": 28377.38078355,
+      "p50 done s": 2.627897285,
+      "p90 done s": 3.4453643564,
+      "cached %": 75.1133635636
+    }
+  },
+  "Qwen/Qwen3-1.7B": {
+    "HF static": {
+      "wall s": 188.191871555,
+      "req/s": 0.5313725783,
+      "out tok/s": 47.1805712257,
+      "all tok/s": 764.342257779,
+      "p50 done s": 132.485339658,
+      "p90 done s": 182.5938259,
+      "cached %": 0.0
+    },
+    "tinyserve (no prefix cache)": {
+      "wall s": 20.499311466,
+      "req/s": 4.8782126251,
+      "out tok/s": 427.380208088,
+      "all tok/s": 7011.2110954742,
+      "p50 done s": 13.5236514005,
+      "p90 done s": 16.0077871533,
+      "cached %": 0.0
+    },
+    "tinyserve (prefix cache)": {
+      "wall s": 11.433388398,
+      "req/s": 8.7463135616,
+      "out tok/s": 766.089604857,
+      "all tok/s": 12570.4642400796,
+      "p50 done s": 4.873116225,
+      "p90 done s": 7.0343808299,
+      "cached %": 75.1133635636
+    }
+  },
+  "Qwen/Qwen3-4B": {
+    "HF static": {
+      "wall s": 323.279307092,
+      "req/s": 0.3093300369,
+      "out tok/s": 29.454406116,
+      "all tok/s": 446.9385971521,
+      "p50 done s": 207.913769559,
+      "p90 done s": 308.669966717,
+      "cached %": 0.0
+    },
+    "tinyserve (no prefix cache)": {
+      "wall s": 43.921554154,
+      "req/s": 2.2767864646,
+      "out tok/s": 200.083994505,
+      "all tok/s": 3272.9260785256,
+      "p50 done s": 30.3767137055,
+      "p90 done s": 35.880397515,
+      "cached %": 0.0
+    },
+    "tinyserve (prefix cache)": {
+      "wall s": 23.086431774,
+      "req/s": 4.3315485467,
+      "out tok/s": 407.3821408206,
+      "all tok/s": 6253.4133214379,
+      "p50 done s": 10.0623930175,
+      "p90 done s": 14.5712107499,
+      "cached %": 75.1133635636
+    }
+  },
+  "Qwen/Qwen3-8B": {
+    "HF static": {
+      "wall s": 307.746043552,
+      "req/s": 0.3249432514,
+      "out tok/s": 26.4796255573,
+      "all tok/s": 465.0360353888,
+      "p50 done s": 167.085426334,
+      "p90 done s": 276.035162777,
+      "cached %": 0.0
+    },
+    "tinyserve (no prefix cache)": {
+      "wall s": 78.408407293,
+      "req/s": 1.2753734383,
+      "out tok/s": 103.2669872982,
+      "all tok/s": 1824.5619945499,
+      "p50 done s": 38.925156593,
+      "p90 done s": 64.9766502195,
+      "cached %": 0.0
+    },
+    "tinyserve (prefix cache)": {
+      "wall s": 35.313460336,
+      "req/s": 2.8317813958,
+      "out tok/s": 228.9778436625,
+      "all tok/s": 4050.8632866593,
+      "p50 done s": 15.535624592,
+      "p90 done s": 21.9277831301,
+      "cached %": 75.1133635636
+    }
+  }
+}

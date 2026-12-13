@@ -1,54 +1,70 @@
 """
 tinyserve: a small vLLM-style inference engine in one file.
 
-This is a simpler implementation of Paged KV Cache with prefix caching, 
-continuous batching with chunked prefill, FlashAttention (or a pure torch reference), 
-CUDA graphs for decoding and an OpenAI-compatible HTTP Server
+This is a simpler implementation of Paged KV Cache with prefix caching,
+continuous batching with chunked prefill, FlashAttention (or a pure torch
+reference) and CUDA graphs for decoding.
 
-Current support for Llama class models like Llama3, Qwen2/3 and Qwen3MoE
+Current support is for Llama-style dense models such as Qwen2/2.5 and Qwen3.
+The HTTP server and the optional Triton/MoE kernels are not part of this build.
 """
 import argparse
-import asyncio
-import atexit
-import copy
-import datetime
-import faulthandler
+import gc
 import glob
-import json
 import os
-import queue
-import re
-import signal
-import socket
-import threading
+import random
 import time
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-import traceback
 import warnings
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn.functional as F
 import torch.nn as nn
 
+from datasets import load_dataset
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
 from transformers import AutoConfig
+from transformers import AutoModelForCausalLM
 from transformers import AutoTokenizer, GenerationConfig
-
-from fastapi import Request as HTTPRequest
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse, StreamingResponse
 
 try:
     from flash_attn import flash_attn_varlen_func
     FLASH_ATTN_AVAILABLE = True
-except:
+except ImportError:
     FLASH_ATTN_AVAILABLE = False
+
+# The Triton kernels and the P2P all-reduce live in optional sibling modules
+# (tinykernels.py / tinycomm.py) that are not part of this repository. When
+# they are missing we fall back to plain torch ops and the default backend.
+try:
+    import tinykernels as tk
+    TRITON_KERNELS_AVAILABLE = True
+except ImportError:
+    tk = None
+    TRITON_KERNELS_AVAILABLE = False
+
+try:
+    import tinycomm as tc
+except ImportError:
+    tc = None
+
+# MoE layers only exist when the kernels module provides them.
+SparseMoE = getattr(tk, "SparseMoE", None) if tk is not None else None
+
+# Tensor parallel state. The single-process path in this file is TP_SIZE == 1;
+# a launcher may export these when running one process per GPU.
+TP_SIZE = int(os.environ.get("TP_SIZE", "1"))
+TP_RANK = int(os.environ.get("TP_RANK", "0"))
+TP_GROUP = None
+TP_CPU_GROUP = None
+TP_P2P = None
+TRITON_KERNELS = False
 
 @dataclass
 class Config:
@@ -71,6 +87,9 @@ class Config:
     p2p_all_reduce: bool = True # tp > 1: our all-reduce over NVLink/P2P (tinycomm.py) instead of NCCL
 
     def __post_init__(self):
+        # accept "flash-attn" as well as "flash_attn"
+        self.attention_backend = self.attention_backend.replace("-", "_")
+
         # if flash_attn not available dont use
         if self.attention_backend == "flash_attn" and not FLASH_ATTN_AVAILABLE:
             warnings.warn("flash attention not available, default to torch")
@@ -81,6 +100,10 @@ class Config:
             if self.attention_backend == "triton":
                 self.attention_backend = "flash_attn" if FLASH_ATTN_AVAILABLE else "torch"
             self.use_triton_kernels = False
+
+        if self.attention_backend == "triton" and not TRITON_KERNELS_AVAILABLE:
+            warnings.warn("triton attention not available, falling back to flash_attn (or torch)")
+            self.attention_backend = "flash_attn" if FLASH_ATTN_AVAILABLE else "torch"
 
         # the P2P all-reduce is one of the Triton kernels: --no-triton-kernels means NCCL
         if not self.use_triton_kernels:
@@ -93,9 +116,12 @@ class Config:
         # our manually looped torch implementation cant be cuda graphed
         if self.attention_backend == "torch":
             self.use_cuda_graphs = False  # its Python loop can't be captured
+        if not torch.cuda.is_available():
+            self.use_cuda_graphs = False
 
-        assert self.tensor_parallel_size <= torch.cuda.device_count(), \
-            f"--tensor-parallel-size {self.tensor_parallel_size} but only {torch.cuda.device_count()} GPUs visible"
+        if self.tensor_parallel_size > 1:
+            assert torch.cuda.is_available() and self.tensor_parallel_size <= torch.cuda.device_count(), \
+                f"--tensor-parallel-size {self.tensor_parallel_size} but only {torch.cuda.device_count()} GPUs visible"
 
 
 @dataclass
@@ -105,6 +131,8 @@ class SamplingParams:
     top_k: int = -1          # -1 means off
     max_tokens: int = 64     # max tokens to gen
     ignore_eos: bool = False # normally we stop gen on eos token
+    forced_token_ids: list[int] | None = None # teacher forcing for equivalence tests
+    return_logprobs: bool = False             # keep per-token logprobs (debug)
 
 
 class Request:
@@ -160,8 +188,9 @@ class KVcacheManager:
     def __init__(self,num_blocks,block_size,enable_caching):
         self.block_size = block_size
         self.enable_caching = enable_caching
-        self.ref_cnt = [0]*block_size
-        self.block_hash: list[int|None] = [None]*block_size
+        # one entry per block id, not per token slot in a block
+        self.ref_cnt = [0]*num_blocks
+        self.block_hash: list[int|None] = [None]*num_blocks
         self.free: OrderedDict[int,None] = OrderedDict((i,None) for i in range(1,num_blocks))
         self.hash_to_block: dict[int,int] = {}
 
@@ -193,7 +222,7 @@ class KVcacheManager:
             hits.append(b)
         return hits
 
-    def allocate(self, req, num_new_tokens, cached):
+    def allocate(self, req, num_new_tokens, cached=()):
 
         total = (
             req.num_computed_tokens
@@ -201,12 +230,12 @@ class KVcacheManager:
             + num_new_tokens
         )
 
-        toal_needed_blocks = -(-total//self.block_size)
-        need = toal_needed_blocks - len(req.block_ids) - len(cached)
+        total_needed_blocks = -(-total//self.block_size)
+        need = total_needed_blocks - len(req.block_ids) - len(cached)
         reclaim = sum(
             1 for b in cached if self.ref_cnt[b] == 0
         )
-        if need + reclaim > self.free:
+        if need + reclaim > self.num_free:
             return False
 
         for b in cached:
@@ -232,7 +261,8 @@ class KVcacheManager:
             return
         self._update_hashes(req)
 
-        for i in range(num_tokens//self.block_size):
+        n = min(num_tokens//self.block_size, len(req.block_ids), len(req.block_hashes))
+        for i in range(n):
             b,h = req.block_ids[i], req.block_hashes[i]
             if self.block_hash[b] is None:
                 self.block_hash[b] = h
@@ -282,10 +312,16 @@ class Scheduler:
         while i < len(self.running) and budget>0:
             req = self.running[i]
             n = min(req.num_tokens-req.num_computed_tokens, budget)
+            if n <= 0:
+                i += 1
+                continue
             while not self.kv.allocate(req,n):
+                if not self.running:
+                    break
                 victim = self.running.pop()
                 self.kv.free_request(victim)
                 victim.num_computed_tokens = 0 #If get lucky then reclaim cached tokens
+                victim.was_preempted = True
                 self.waiting.append(victim)
                 budget += plan.pop(victim.request_id,0)
                 preempted = True
@@ -321,8 +357,8 @@ class Scheduler:
                 req.num_computed_tokens += plan[req.request_id]
         return batch
 
-    def finish(self, req: Request, reson: str):
-        req.finished, req.finish_reason = True, reason #type: ignore
+    def finish(self, req: Request, reason: str):
+        req.finished, req.finish_reason = True, reason
         if req in self.running:
             self.running.remove(req)
         elif req in self.waiting:
@@ -354,13 +390,14 @@ def torch_ref_attention(
     # H = num query heads
     # Hkv = kv heads
     # bs = batch size
-    H, Hkv, bs = q.shape[1], k_cache.shape[2], k_cache[1]
+    H, Hkv, bs = q.shape[1], k_cache.shape[2], k_cache.shape[1]
     # qsl[:], qsl[i+1]: query slice
     # seq_lens[i] = full context length
     qsl, seq_lens = meta.query_start_loc_cpu, meta.seq_lens_loc_cpu
+    bs = int(bs)
 
-    for i in range(meta.num_seq):
-        s, e, kv_len = qsl[i], qsl[i+1], seq_lens[i]
+    for i in range(meta.num_seqs):
+        s, e, kv_len = int(qsl[i]), int(qsl[i+1]), int(seq_lens[i])
         q_len = e-s
         blocks = meta.block_table[i,:-(-kv_len//bs)].long()
         k = k_cache[blocks].flatten(0,1)[:kv_len]
@@ -381,9 +418,10 @@ def torch_ref_attention(
 
 def flash_attention(q,k_cache, v_cache, meta, scale):
     return flash_attn_varlen_func(
-        q,k_cache,v_cache,
-        cu_seglens_q = meta.query_start_loc, cu_seqlens_k=meta.cu_seglens_k,
-        softmax_scale=scale,causal=True, block_table=meta.block_table
+        q, k_cache, v_cache,
+        cu_seqlens_q=meta.query_start_loc, cu_seqlens_k=meta.cu_seqlens_k,
+        max_seqlen_q=meta.max_query_len, max_seqlen_k=meta.max_seq_lens,
+        softmax_scale=scale, causal=True, block_table=meta.block_table
     )
 
 def kv_cache_demo():
@@ -462,6 +500,13 @@ def kv_cache_demo():
 
 def attention_demo():
 
+    if not torch.cuda.is_available():
+        print("attn-demo requires CUDA")
+        return
+    if not FLASH_ATTN_AVAILABLE:
+        print("attn-demo compares against FlashAttention, which is not installed")
+        return
+
     torch.manual_seed(0)
 
     dev, dt = "cuda", torch.bfloat16
@@ -530,7 +575,8 @@ def attention_demo():
         cu_seqlens_k=torch.tensor(cu_k, dtype=torch.int32, device=dev),
         block_table=block_table.to(dev),
         num_seqs=len(spec), max_query_len=max(q for _, q, _ in spec),
-        max_seq_len=max(seq_lens), query_start_loc_cpu=qsl, seq_lens_cpu=seq_lens)
+        max_seq_lens=max(seq_lens), query_start_loc_cpu=qsl, seq_lens_loc_cpu=seq_lens
+        )
 
     print("One step, three requests, one flat batch of", q.shape[0], "tokens\n")
     print(f"  {'request':18} {'q_len':>6} {'ctx':>5} {'seq_len':>8}  pages (scattered)")
@@ -552,6 +598,8 @@ def attention_demo():
     print("Matches:", same)
 
 ATTENTION_BACKENDS = {"flash_attn": flash_attention, "torch": torch_ref_attention}
+if TRITON_KERNELS_AVAILABLE and hasattr(tk, "triton_attention"):
+    ATTENTION_BACKENDS["triton"] = tk.triton_attention
 ATTN_META: AttnMetadata | None = None
 ATTN_FN = flash_attention
 
@@ -577,7 +625,7 @@ class RMSNorm(nn.Module):
         return (xf*torch.rsqrt(xf.pow(2).mean(-1,keepdim=True) + self.eps)*self.weight.float()).to(x.dtype)
 
 def rotary(x,cos,sin):
-    x1, x2 = x.float().chunk(2, dum=-1)
+    x1, x2 = x.float().chunk(2, dim=-1)
     cos, sin = cos[:,None], sin[:,None]
     return torch.cat([x1*cos-x2*sin,x2*cos+x1*sin],-1).to(x.dtype)
 
@@ -589,7 +637,8 @@ class Attention(nn.Module):
         super().__init__()
         self.H = cfg.num_attention_heads
         self.Hkv = cfg.num_key_value_heads
-        self.D = getattr(cfg,"heads_dim",None) or cfg.hidden_size//self.H
+        # Qwen3 stores head_dim explicitly (e.g. 128 while hidden_size/heads = 80)
+        self.D = getattr(cfg, "head_dim", None) or cfg.hidden_size//self.H
 
         qkv_bias = getattr(cfg, "attention_bias", False) or cfg.model_type=="qwen2"
         self.q_proj = nn.Linear(cfg.hidden_size, self.H*self.D,bias = qkv_bias)
@@ -600,7 +649,7 @@ class Attention(nn.Module):
         self.qk_norm = cfg.model_type == "qwen3"
         if self.qk_norm:
             self.q_norm = RMSNorm(self.D, cfg.rms_norm_eps)
-            self.k_norm = RMSNorm(self.D,cfg.res_norm_eps)
+            self.k_norm = RMSNorm(self.D, cfg.rms_norm_eps)
 
         self.layer_idx = layer_idx
         self.kv_cache: torch.Tensor | None = None # [2,num_blocks,block_size,Hkv,D]
@@ -613,7 +662,7 @@ class Attention(nn.Module):
 
         if self.qk_norm:
             q, k = self.q_norm(q), self.k_norm(k)
-        q,k = rotary(q,cos=cos,sin=sin)
+        q, k = rotary(q, cos=cos, sin=sin), rotary(k, cos=cos, sin=sin)
 
         meta = ATTN_META
         if meta is None:
@@ -622,7 +671,7 @@ class Attention(nn.Module):
         n = meta.slot_mapping.shape[0]
         k_cache.view(-1,self.Hkv, self.D).index_copy_(0,meta.slot_mapping,k[:n])
         v_cache.view(-1,self.Hkv,self.D).index_copy_(0,meta.slot_mapping,v[:n])
-        out = ATTN_FN(q[:n],k_cache=k_cache,meta,self.D**-0.5) #type: ignore
+        out = ATTN_FN(q[:n], k_cache, v_cache, meta, self.D**-0.5)
         return self.o_proj(out.reshape(n,-1))
 
 class MLP(nn.Module):
@@ -664,7 +713,8 @@ class Model(nn.Module):
 
         # RoPE table indexed by absolute position
         rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
-        assert rope.get("rope_type", "default") == "default", "only plain RoPE in this tutorial"
+        assert rope.get("rope_type", rope.get("type", "default")) == "default", \
+            "only plain RoPE is supported"
         
         theta = getattr(cfg, "rope_theta", None) or rope.get("rope_theta", 10000.0)
         D = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -689,12 +739,16 @@ class Model(nn.Module):
 def load_model(name: str, dtype, max_position: int):
     """quick helper method to load weights into our model"""
     path = name if os.path.isdir(name) else snapshot_download(
-        name, allow_patterns=["*.json", "*.safetensors", "tokenizer*", "*.txt"])
+        name, allow_patterns=["*.json", "*.safetensors", "tokenizer*", "*.txt",
+                              "*.jinja", "*.model"])
     cfg = AutoConfig.from_pretrained(path)
+    prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
-    with torch.device("cuda"):
-        model = Model(cfg, max_position)
-    torch.set_default_dtype(torch.float32)
+    try:
+        with torch.device("cuda"):
+            model = Model(cfg, max_position)
+    finally:
+        torch.set_default_dtype(prev_dtype)
     params = dict(model.named_parameters())
     with torch.no_grad():
         for f in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
@@ -706,10 +760,10 @@ def load_model(name: str, dtype, max_position: int):
     return model.eval()
 
 def sample(logits,params):
-    greedy = logits.argmax(axis=-1)
+    greedy = logits.argmax(dim=-1)
     if all(p.temperature ==0 for p in params):
         return greedy.tolist()
-    dev = logits.device()
+    dev = logits.device
     temp = torch.tensor([p.temperature or 1.0 for p in params], device=dev)
     logits = logits/temp[:,None] # B*V/B*1
     V = logits.shape[-1]
@@ -717,9 +771,9 @@ def sample(logits,params):
     top_p = torch.tensor([p.top_p for p in params],device=dev)
     sorted_logits, idx = logits.sort(-1,descending=True)
     ranks = torch.arange(V,device=dev)[None,:]
-    probs = sorted_logits.softmax(axis=-1)
+    probs = sorted_logits.softmax(dim=-1)
     drop = (ranks>=top_k[:,None]) | (probs.cumsum(-1)-probs > top_p[:,None])
-    sorted_logits = sorted_logits.masked_fill(drop,float("inf"))
+    sorted_logits = sorted_logits.masked_fill(drop,float("-inf"))
     probs = torch.empty_like(logits).scatter_(-1, idx, sorted_logits).softmax(-1)
     # Gumbel-max: argmax(log p + Gumbel(0,1)) ~ Categorical(p).
     # G = -log Exp(1), so argmax(p / Exp(1)) is the same thing.
@@ -763,9 +817,7 @@ class ModelRunner:
         self.used_by_others = total - free
 
         t = time.time()
-        self.model = load_model(
-            cfg.model, cfg.dtype, cfg.max_model_len, TP_RANK, TP_SIZE, cfg.expert_parallel
-        )
+        self.model = load_model(cfg.model, cfg.dtype, cfg.max_model_len)
         if TP_RANK == 0:
             print(f"[tinyserve] model weights: {torch.cuda.memory_allocated() / 2**30:.2f} GiB"
                   f"{' per GPU' if TP_SIZE > 1 else ''}, loaded in {time.time() - t:.1f}s")
@@ -775,7 +827,8 @@ class ModelRunner:
 
         # MoE layers, if any. The reference expert loop syncs with the host for
         # every expert, which a CUDA graph can't record, so it runs eagerly
-        self.moe = [l.mlp for l in self.model.layers if isinstance(l.mlp, SparseMoE)]
+        self.moe = ([l.mlp for l in self.model.layers if isinstance(l.mlp, SparseMoE)]
+                    if SparseMoE is not None else [])
         if self.moe and not cfg.use_triton_kernels and cfg.use_cuda_graphs:
             if TP_RANK == 0:
                 warnings.warn("MoE with --no-triton-kernels uses the python expert loop, "
@@ -786,17 +839,12 @@ class ModelRunner:
         self.H, self.Hkv = mc.num_attention_heads, mc.num_key_value_heads
         self.D = getattr(mc, "head_dim", None) or mc.hidden_size // self.H
         self.num_layers = mc.num_hidden_layers
-        ATTENTION_BACKENDS = {
-            "flash_attn": flash_attention,
-            "torch": torch_ref_attention,
-            "triton": triton_attention,
-        }
 
         global ATTN_FN, TRITON_KERNELS, TP_P2P
         ATTN_FN = ATTENTION_BACKENDS[cfg.attention_backend]
         TRITON_KERNELS = cfg.use_triton_kernels
 
-        if TP_SIZE > 1 and cfg.p2p_all_reduce:
+        if TP_SIZE > 1 and cfg.p2p_all_reduce and tc is not None:
             if tc.P2PAllReduce.supported(TP_SIZE):
                 TP_P2P = tc.P2PAllReduce(TP_CPU_GROUP, TP_RANK, TP_SIZE, 
                                          max_elems=cfg.max_num_batched_tokens * mc.hidden_size)
@@ -910,8 +958,9 @@ class ModelRunner:
         budget = min(budget, free + reserved - peak)
 
         # Bytes for one page id across every layer:
-        #   2 (K and V) * L * tokens/page * Hkv * D * 2 bytes (fp16/bf16)
-        bytes_per_block = 2 * self.num_layers * self.cfg.block_size * self.Hkv * self.D * 2
+        #   2 (K and V) * L * tokens/page * Hkv * D * element size
+        elt_bytes = torch.finfo(self.cfg.dtype).bits // 8
+        bytes_per_block = 2 * self.num_layers * self.cfg.block_size * self.Hkv * self.D * elt_bytes
 
         # Fit as many pages as the budget allows, but never more than
         # "every seq slot filled to max_model_len" plus page 0 (the null page).
@@ -921,7 +970,7 @@ class ModelRunner:
         # Tensor parallel: every rank must use the same page count, since rank 0's
         # one block table addresses all of them. Free memory can differ per GPU
         # so everyone takes the smallest case
-        if TP_SIZE > 1:
+        if TP_SIZE > 1 and dist.is_available() and dist.is_initialized():
             t = torch.tensor([num_blocks], device="cuda")
             dist.all_reduce(t, op=dist.ReduceOp.MIN)
             num_blocks = int(t.item())
@@ -948,7 +997,7 @@ class ModelRunner:
         return num_blocks
     
 
-    def _prepare(self, batch, pad_to, for_graph=False):
+    def _prepare(self, batch, pad_to=0, for_graph=False):
         bs = self.cfg.block_size
         ids, pos, slots, logit_rows = [], [], [], []
         qsl, seq_lens = [0], []
@@ -1158,7 +1207,7 @@ class Detokenizer:
         )
 
         # Don't emit anything if:
-        # 1. new didn't get any longer, meaning no new text appeared.
+        # 1. new didn't grow on top of what we already emitted.
         #
         # OR
         #
@@ -1166,8 +1215,9 @@ class Detokenizer:
         #
         # "�" can indicate an incomplete multi-byte UTF-8 character.
         # We wait for another token before emitting it.
-        if len(new) <= len(old) or (new.endswith("�") and not final):
+        if not new.startswith(old) or (new.endswith("�") and not final):
             return ""
+
         # `old` is the text we already know about.
         # Everything after it is newly generated text.
         #
@@ -1176,6 +1226,8 @@ class Detokenizer:
         #   new = "Hello world"
         #   delta = " world"
         delta = new[len(old):]
+        if not delta:
+            return ""
 
         # Add the newly generated text to our complete output.
         self.text += delta
@@ -1189,7 +1241,7 @@ class Detokenizer:
         self.prefix, self.read = self.read, len(ids)
 
         # Return only the newly generated text.
-        return delta     
+        return delta
 
 
 class Engine:
@@ -1220,7 +1272,7 @@ class Engine:
 
 
         # Set up the kv cache and scheduler
-        self.kv = KVCacheManager(num_blocks, cfg.block_size, cfg.enable_prefix_caching)
+        self.kv = KVcacheManager(num_blocks, cfg.block_size, cfg.enable_prefix_caching)
         self.scheduler = Scheduler(cfg, self.kv)
 
         # set up storage for the rest
@@ -1331,37 +1383,308 @@ class Engine:
                     done[o.request_id] = o
         return [done[r] for r in rids]   
 
-    
+def build_shared_prefix(tok, alpaca, num_tokens: int, seed: int) -> str:
+    """
+    A long system prompt every request starts with and instruction plus few shot
+    examples drawn from alpaca until we hit atleast num_tokens. This is obviously
+    a little weird as it will probably mess with the final answers, but we dont
+    really care about generation quality, simply throughput and this is an
+    easy way to test prefix cache. 
+    """
+    rng = random.Random(seed + 1)
+    text = ("You are a helpful assistant. Answer the user's request directly and "
+            "concisely. Here are some examples of good answers:\n")
+    while len(tok(text)["input_ids"]) < num_tokens:
+        x = alpaca[rng.randrange(len(alpaca))]
+        text += (f"\n### Request\n{x['instruction']} {x['input'] or ''}".rstrip()
+                 + f"\n### Answer\n{x['output']}\n")
+    return text
+
+def load_benchmark_prompts(tok, num_prompts: int, edges: list[int], seed: int, chat: bool,
+                           prefix_tokens: int = 0):
+    """
+    Real instructions from Alpaca + Dolly, sampled equally across length bins.
+
+    With chat=True each instruction is wrapped in the model's chat template, so
+    the model answers and stops at its end-of-turn token. Raw text has no
+    natural end, the model just keeps writing until max_tokens.
+
+    With prefix_tokens > 0 every prompt also starts with the same system
+    prompt of about that many tokens. Bins are still decided by the request's
+    own length, without the shared prefix.
+    """
+
+    alpaca = load_dataset("tatsu-lab/alpaca", split="train")
+    dolly = load_dataset("databricks/databricks-dolly-15k", split="train")
+    texts = ([x["instruction"] + (x["input"] or "") for x in alpaca]
+             + [x["instruction"] + " " + (x["context"] or "") for x in dolly])
+    def encode(texts, system=""):
+        # tokenize with the model's own tokenizer, so lengths are in the units
+        # the engines actually pay for (template tokens included)
+        if chat and tok.chat_template:
+            msgs = [([{"role": "system", "content": system}] if system else [])
+                    + [{"role": "user", "content": t}] for t in texts]
+            try:
+                # Qwen3 knows this flag; Qwen2.5's template does not
+                texts = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                                enable_thinking=False)
+            except TypeError:
+                texts = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            return tok(texts, add_special_tokens=False)["input_ids"]
+        return tok([system + "\n\n" + t if system else t for t in texts],
+                   add_special_tokens=True)["input_ids"]
+
+    # bin every request by its own length, then sample equally per bin
+    lens = [len(p) for p in encode(texts)]
+    names = ["short", "medium", "long"][:len(edges) - 1]
+    by_bin = {name: [i for i, n in enumerate(lens) if lo <= n < hi]
+              for name, lo, hi in zip(names, edges, edges[1:])}
+
+    rng = random.Random(seed)
+    per_bin = [num_prompts // len(names) + (i < num_prompts % len(names)) for i in range(len(names))]
+    picked = []
+    for name, k in zip(names, per_bin):
+        assert len(by_bin[name]) >= k, f"bin {name} only has {len(by_bin[name])} prompts"
+        picked += [(name, i) for i in rng.sample(by_bin[name], k)]
+    rng.shuffle(picked)  
+    # only now prepend the shared system prompt (if any) to the chosen requests
+    system = build_shared_prefix(tok, alpaca, prefix_tokens, seed) if prefix_tokens else ""
+    prompts = encode([texts[i] for _, i in picked], system)
+    return [b for b, _ in picked], prompts, names 
+
+
+@torch.inference_mode()
+def hf_static_generate(model, tok, prompts: list[list[int]], max_tokens: int,
+                       batch_size: int, stop_ids: set[int], ignore_eos: bool):
+    """
+    The standard method: cut the prompts into fixed batches in arrival order,
+    left pad each batch to its longest prompt and call model.generate. A batch
+    only finishes when its slowest row does, and the next batch cannot start
+    until then, so a short request that lands next to a long one waits for it.
+
+    Returns per-request (num_output_tokens, finish_time) plus waste counters:
+        pad_prompt:  prompt slots that were padding
+        pad_decode:  decode slots spent on rows that had already finished
+    """
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0)
+    n_out, done_at = [0] * len(prompts), [0.0] * len(prompts)
+    pad_prompt = pad_decode = 0
+    t0 = time.perf_counter()
+
+    ### loop through the prompts in fixed sized batches
+    for i in range(0, len(prompts), batch_size):
+        chunk = prompts[i:i + batch_size]
+
+        # get the longest sample in this batch
+        L = max(len(p) for p in chunk)
+
+        # left pad, generation continues on the right
+        ids = torch.full((len(chunk), L), pad_id, dtype=torch.long)
+        mask = torch.zeros((len(chunk), L), dtype=torch.long)
+        for j, p in enumerate(chunk):
+            ids[j, L - len(p):] = torch.tensor(p)
+            mask[j, L - len(p):] = 1
+
+        # built in generate
+        gen = model.generate(input_ids=ids.cuda(), attention_mask=mask.cuda(), do_sample=False,
+                             max_new_tokens=max_tokens,
+                             min_new_tokens=max_tokens if ignore_eos else 0,
+                             eos_token_id=list(stop_ids), pad_token_id=pad_id)
+        torch.cuda.synchronize()
+        t = time.perf_counter() - t0
+
+        # count each row's real output, up to and including its first stop
+        # token (the same way the engine counts it)
+        out = gen[:, L:].tolist()
+        steps = len(out[0]) # total generations
+        for j, row in enumerate(out):
+            k = len(row) if ignore_eos else next(
+                (s + 1 for s, tok_id in enumerate(row) if tok_id in stop_ids), len(row))
+            n_out[i + j], done_at[i + j] = k, t
+            pad_decode += steps - k
+        pad_prompt += L * len(chunk) - sum(len(p) for p in chunk)
+
+    return n_out, done_at, pad_prompt, pad_decode
+
+def tinyserve_generate(engine: Engine, prompts: list[list[int]], max_tokens: int, ignore_eos: bool):
+    """
+    Same prompts, all handed to the engine up front. This is Engine.generate
+    but it also records when each request finished: continuous batching lets
+    a short request leave the batch (and free its pages) as soon as it is
+    done, and a waiting request takes its place on the very next step.
+
+    Also returns how many prompt tokens of each request came from the prefix
+    cache instead of being computed.
+    """
+    params = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=ignore_eos)
+    rids = [engine.add_request(p, params) for p in prompts]
+    done: dict[str, tuple[int, float, int]] = {}
+    t0 = time.perf_counter()
+    while engine.has_work():
+        for o in engine.step():
+            if o.finished:
+                done[o.request_id] = (len(o.token_ids), time.perf_counter() - t0,
+                                      o.num_cached_tokens)
+    return ([done[r][0] for r in rids], [done[r][1] for r in rids],
+            [done[r][2] for r in rids])
+
+def benchmark(a):
+    """
+    Real prompts (equal per length bin), chat formatted, all starting with
+    the same long system prompt, all available at t=0, greedy, stop at EOS or
+    max_tokens. Every run uses the same weights, dtype, GPU, prompts and stop
+    tokens. Three runs:
+
+        HF static:                   fixed batches, padded, each batch waits
+                                     for its slowest row
+        tinyserve (no prefix cache): continuous batching over a paged KV
+                                     cache, chunked prefill, CUDA graphs for
+                                     decode; every prompt is fully computed
+        tinyserve (prefix cache):    the same, but the shared system prompt is
+                                     computed once and its KV pages are reused
+
+    Each run is freed before the next one starts, so each gets the whole card.
+    """
+    tok = AutoTokenizer.from_pretrained(a.model)
+    stop_ids = {tok.eos_token_id}
+
+    # grab eos token (GenerationConfig is optional for some checkpoints)
+    try:
+        eos = GenerationConfig.from_pretrained(a.model).eos_token_id
+        stop_ids |= set(eos if isinstance(eos, list) else [eos])
+    except Exception:
+        pass
+
+    # dont need none its sometimes there
+    stop_ids.discard(None)
+    print(f"\n[bench] model: {a.model}")
+
+    # get benchmark prompts
+    edges = [int(x) for x in a.bench_bins.split(",")]
+    bins, prompts, names = load_benchmark_prompts(tok, a.bench_num_prompts, edges, a.seed,
+                                                  chat=not a.bench_raw,
+                                                  prefix_tokens=a.bench_prefix_tokens)
+
+    n = len(prompts)
+    total_in = sum(map(len, prompts))
+    print(f"[bench] {n} prompts, {total_in:,} prompt tokens, max_tokens={a.bench_max_tokens}, "
+          f"{'ignore_eos' if a.ignore_eos else 'stop at EOS'}, "
+          f"shared system prompt of ~{a.bench_prefix_tokens} tokens")
+    for name, lo, hi in zip(names, edges, edges[1:]):
+        lens = [len(p) for b, p in zip(bins, prompts) if b == name]
+        print(f"  {name:6} [{lo:>4}, {hi:>4}) tokens: {len(lens):3d} prompts, "
+              f"mean {sum(lens) / len(lens):6.1f} tokens (with system prompt)")
+
+    results = {}
+
+    # 1. the standard way
+    print(f"\n[bench] HF generate, static batches of {a.bench_hf_batch_size} ...", flush=True)
+    attn = "flash_attention_2" if FLASH_ATTN_AVAILABLE else "sdpa"
+    try:
+        hf = AutoModelForCausalLM.from_pretrained(
+            a.model, dtype=torch.bfloat16, attn_implementation=attn)
+    except TypeError:  # transformers < 4.56 calls it torch_dtype
+        hf = AutoModelForCausalLM.from_pretrained(
+            a.model, torch_dtype=torch.bfloat16, attn_implementation=attn)
+    hf = hf.cuda().eval()
+    hf_static_generate(hf, tok, prompts[:2], 4, 2, stop_ids, a.ignore_eos)   # warm up
+    t = time.perf_counter()
+    n_out, done_at, _, _ = hf_static_generate(
+        hf, tok, prompts, a.bench_max_tokens, a.bench_hf_batch_size, stop_ids, a.ignore_eos)
+    results["HF static"] = (time.perf_counter() - t, n_out, done_at, [0] * n)
+    del hf
+    gc.collect(); torch.cuda.empty_cache()
+
+    # 2. our way, without and then with prefix caching
+    for caching in (False, True):
+        name = f"tinyserve ({'prefix cache' if caching else 'no prefix cache'})"
+        print(f"[bench] {name} ...", flush=True)
+        cfg = Config(model=a.model, attention_backend=a.attention_backend,
+                     max_model_len=a.max_model_len, max_num_seqs=a.max_num_seqs,
+                     max_num_batched_tokens=a.max_num_batched_tokens,
+                     gpu_memory_utilization=a.gpu_memory_utilization,
+                     use_cuda_graphs=not a.no_cuda_graphs,
+                     enable_prefix_caching=caching)
+        engine = Engine(cfg)
+
+        # warm up on an unrelated prompt, so the shared system prompt is not
+        # already sitting in the cache when the clock starts
+        engine.generate([tok.encode("Warm up.")] * 2, SamplingParams(temperature=0.0, max_tokens=4))
+        t = time.perf_counter()
+        n_out, done_at, cached = tinyserve_generate(engine, prompts, a.bench_max_tokens,
+                                                    a.ignore_eos)
+        results[name] = (time.perf_counter() - t, n_out, done_at, cached)
+        del engine
+        gc.collect(); torch.cuda.empty_cache()
+    # 3. report
+    df = pd.DataFrame({
+        name: {
+            "wall s": wall,
+            "req/s": n / wall,
+            "out tok/s": sum(n_out) / wall,
+            "all tok/s": (total_in + sum(n_out)) / wall,
+            "p50 done s": np.percentile(done_at, 50),
+            "p90 done s": np.percentile(done_at, 90),
+            "cached %": 100 * sum(cached) / total_in,
+        }
+        for name, (wall, n_out, done_at, cached) in results.items()
+    }).T
+    print()
+    print(df.round(2).to_string())
+    return df
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('command',choices=['serve','generate','kv-demo','attn-demo','bench'])
+    ap.add_argument('command', choices=['serve', 'generate', 'kv-demo', 'attn-demo', 'bench'])
     ap.add_argument("--model", default="Qwen/Qwen3-4B")
-    ap.add_argument("--port",type=int,default=8000)
+    ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--prompt", default="The capital of France is")
-    ap.add_argument("--max-tokens",type=int,default=64)
-    ap.add_argument("--temperature",type=float,default=0.0)
-    ap.add_argument("--attention-backend",default="flash-attn",choices=['flash_attn','torch'])
-    ap.add_argument("--max-model-len",type=int,default=8192)
-    ap.add_argument("--max-num-seqs",type=int,default=128)
-    ap.add_argument("--max-num-batched_tokens",type=int,default=2048)
-    ap.add_argument("-gpu-memory-utilization",type=float,default=0.85)
-    ap.add_argument("--no-cuda-graphs",action='store true')
-    ap.add_argument("--no-prefix-caching",action='store true')
-    ap.add_argument("--bench-num-prompts",type=int,default=100)
-    ap.add_argument("--bench-bins",default="1,64,512,2048",help="prompt length bin edges in tokens, prompts are split equally across bins")
-    ap.add_argument("--bench-max-tokens",type=int,default=512)
-    ap.add_argument("--bench-hf-batch-size",type=int,default=16)
-    ap.add_argument("--ignore-eos",action="store true",help="bench every request")
-    ap.add_argument("--bench-prefix-tokens",type=int,default=1024,help="bench length of the system prompt")
-    ap.add_argument("--bench-raw",action="store true",help="bench use the raw instruction")
-    ap.add_argument("--seed",type=int,default=0)
+    ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--attention-backend", default="flash_attn", choices=['flash_attn', 'torch'])
+    ap.add_argument("--max-model-len", type=int, default=8192)
+    ap.add_argument("--max-num-seqs", type=int, default=128)
+    ap.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    ap.add_argument("--no-cuda-graphs", action='store_true')
+    ap.add_argument("--no-prefix-caching", action='store_true')
+    ap.add_argument("--bench-num-prompts", type=int, default=100)
+    ap.add_argument("--bench-bins", default="1,64,512,2048",
+                    help="prompt length bin edges in tokens, prompts are split equally across bins")
+    ap.add_argument("--bench-max-tokens", type=int, default=512)
+    ap.add_argument("--bench-hf-batch-size", type=int, default=16)
+    ap.add_argument("--ignore-eos", action="store_true", help="bench every request")
+    ap.add_argument("--bench-prefix-tokens", type=int, default=1024,
+                    help="bench length of the system prompt")
+    ap.add_argument("--bench-raw", action="store_true", help="bench use the raw instruction")
+    ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
+
     if a.command == 'kv-demo':
         kv_cache_demo()
         return
     if a.command == 'attn-demo':
         attention_demo()
         return
+    if a.command == 'bench':
+        benchmark(a)
+        return
+    if a.command == 'serve':
+        # The HTTP layer is not part of this single-file build.
+        print("serve: no HTTP server in this build; use 'generate' or 'bench'")
+        return
+
+    cfg = Config(model=a.model, attention_backend=a.attention_backend,
+                 max_model_len=a.max_model_len, max_num_seqs=a.max_num_seqs,
+                 max_num_batched_tokens=a.max_num_batched_tokens,
+                 gpu_memory_utilization=a.gpu_memory_utilization,
+                 use_cuda_graphs=not a.no_cuda_graphs,
+                 enable_prefix_caching=not a.no_prefix_caching)
+    engine = Engine(cfg)
+    out = engine.generate([a.prompt], SamplingParams(temperature=a.temperature,
+                                                     max_tokens=a.max_tokens))[0]
+    print(a.prompt + out.text)
+
 
 if __name__ == '__main__':
     main()
